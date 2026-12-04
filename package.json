@@ -1,0 +1,41 @@
+{
+  "name": "whisper-web",
+  "version": "0.0.0",
+  "description": "Whisper speech recognition in the browser, Vietnamese first (PhoWhisper): no server. Work in progress.",
+  "author": "ToanPham",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/webdev-toanpham/whisper-web.git"
+  },
+  "homepage": "https://github.com/webdev-toanpham/whisper-web#readme",
+  "bugs": {
+    "url": "https://github.com/webdev-toanpham/whisper-web/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "keywords": [
+    "whisper",
+    "phowhisper",
+    "speech-recognition",
+    "asr",
+    "speech-to-text",
+    "vietnamese",
+    "onnx",
+    "webgpu",
+    "webassembly",
+    "browser"
+  ],
+  "scripts": {
+    "bench": "vite --config bench/vite.config.js",
+    "sample": "sh scripts/sample.sh",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "onnxruntime-web": "^1.31.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

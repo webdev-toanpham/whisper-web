@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>whisper-web encoder bench</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #fff;
+        --fg: #1b1b1f;
+        --muted: #6b6b76;
+        --line: #d9d9e0;
+        --accent: #2f5bd3;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #15151a;
+          --fg: #e8e8ee;
+          --muted: #9a9aa6;
+          --line: #33333d;
+          --accent: #8aa8ff;
+        }
+      }
+      body {
+        margin: 0;
+        padding: 16px;
+        background: var(--bg);
+        color: var(--fg);
+        font: 15px/1.45 system-ui, sans-serif;
+      }
+      h1 {
+        font-size: 1.2rem;
+        margin: 0 0 4px;
+      }
+      p {
+        margin: 4px 0 12px;
+        color: var(--muted);
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        margin: 12px 0;
+      }
+      select,
+      input,
+      button {
+        font: inherit;
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        color: var(--fg);
+      }
+      input {
+        width: 4em;
+      }
+      button {
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--bg);
+      }
+      .table {
+        overflow-x: auto;
+      }
+      table {
+        border-collapse: collapse;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      th,
+      td {
+        border-bottom: 1px solid var(--line);
+        padding: 4px 10px;
+        text-align: right;
+      }
+      th:nth-child(-n + 3),
+      td:nth-child(-n + 3) {
+        text-align: left;
+      }
+      td:last-child {
+        text-align: left;
+        color: var(--muted);
+      }
+      pre {
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-all;
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Whisper encoder bench</h1>
+    <p>One 30-second window through the encoder, on ONNX Runtime Web: WebAssembly with 1–4 threads, or WebGPU. Each run loads the page afresh.</p>
+    <p id="device"></p>
+    <div class="controls">
+      <select id="model"></select>
+      <select id="dtype"></select>
+      <select id="ep">
+        <option value="wasm">wasm</option>
+        <option value="webgpu">webgpu</option>
+        <option value="jsep">webgpu (jsep)</option>
+      </select>
+      <label>threads <select id="threads"><option>1</option><option selected>2</option><option>4</option><option>6</option></select></label>
+      <label>runs <input id="runs" type="number" min="1" max="20" value="3" /></label>
+      <button id="one" class="primary">Run</button>
+    </div>
+    <div class="controls">
+      <button id="desktop">Plan: computer</button>
+      <button id="phone">Plan: phone</button>
+      <button id="stop">Stop</button>
+      <button id="copy">Copy JSON</button>
+      <button id="clear">Clear</button>
+    </div>
+    <div class="table">
+      <table>
+        <thead>
+          <tr>
+            <th>model</th>
+            <th>weights</th>
+            <th>backend</th>
+            <th>threads</th>
+            <th>load s</th>
+            <th>1st run s</th>
+            <th>run s</th>
+            <th>SNR dB</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <pre id="out"></pre>
+    <script type="module" src="./encoder.ts"></script>
+  </body>
+</html>
