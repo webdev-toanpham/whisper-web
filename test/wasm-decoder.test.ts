@@ -10,7 +10,7 @@ import * as ort from 'onnxruntime-web';
 import { describe, expect, it } from 'vitest';
 import { greedy } from '../src/greedy';
 import { logMel } from '../src/mel';
-import { Decoder, Encoder, type Ort } from '../src/ort';
+import { Decoder, Encoder, type Ort } from '../bench/ort';
 import { Tokenizer } from '../src/tokenizer';
 import { WasmDecoder, quantize } from '../src/wasm-decoder';
 

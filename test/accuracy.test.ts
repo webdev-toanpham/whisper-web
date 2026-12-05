@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { describe, it } from 'vitest';
 import { greedy } from '../src/greedy';
 import { logMel } from '../src/mel';
-import { errors, sum } from '../src/score';
+import { errors, sum } from '../bench/score';
 import { Tokenizer } from '../src/tokenizer';
 import { WasmDecoder } from '../src/wasm-decoder';
 import { WasmEncoder } from '../src/wasm-encoder';

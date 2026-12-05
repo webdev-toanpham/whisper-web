@@ -124,9 +124,9 @@ export class Engine {
     const segments: Segment[] = [];
     const tok = this.tokenizer;
     const energy = frameEnergy(audio);
-    const level = silenceLevel(energy);
+    const silent = Math.max(silenceLevel(energy, 6), -65);
     for (const span of splitAudio(audio, options, energy)) {
-      if (isSilent(energy, span, level)) continue;
+      if (isSilent(energy, span, silent)) continue;
       stats.windows++;
       let t = performance.now();
       const samples = audio.subarray(span.start, span.end);

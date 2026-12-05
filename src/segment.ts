@@ -37,13 +37,16 @@ const SEARCH_FROM = 20 * SAMPLE_RATE;
 const SMOOTH = 30; // frames (300 ms) averaged when looking for the quietest moment
 const PAUSE = 30; // frames (300 ms) of silence that make a pause
 
-/** The level under which a frame is silence: near the recording's noise floor, well under its loudest. */
-export function silenceLevel(energy: Float32Array): number {
+/**
+ * The level under which a frame is silence: a little above the recording's noise floor (its
+ * 10th percentile), and at least 15 dB under its loudest frame. Quiet speakers stay above it.
+ */
+export function silenceLevel(energy: Float32Array, margin = 8): number {
   if (energy.length === 0) return -Infinity;
   const sorted = Float32Array.from(energy).sort();
   const floor = sorted[Math.floor(sorted.length * 0.1)];
   const loudest = sorted[sorted.length - 1];
-  return Math.min(loudest - 20, Math.max(floor + 12, loudest - 50));
+  return Math.min(loudest - 15, floor + margin);
 }
 
 /** The middle of each pause (frames), in order. */
@@ -96,8 +99,11 @@ export function splitAudio(audio: Float32Array, options: SplitOptions = {}, ener
   return spans;
 }
 
-/** Whether a span is silence: under 200 ms of frames above the silence level. */
-export function isSilent(energy: Float32Array, span: Span, level = silenceLevel(energy)): boolean {
+/**
+ * Whether a span is silence: under 200 ms of frames above `level` (by default 6 dB over the
+ * noise floor, and −65 dBFS). Low, as a quiet word dropped is worse than some silence kept.
+ */
+export function isSilent(energy: Float32Array, span: Span, level = Math.max(silenceLevel(energy, 6), -65)): boolean {
   let loud = 0;
   for (let f = Math.floor(span.start / HOP), end = Math.ceil(span.end / HOP); f < end; f++) if (energy[f] > level) loud++;
   return loud < 20;

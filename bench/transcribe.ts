@@ -15,9 +15,9 @@
 import { greedy } from '../src/greedy';
 import { asFloat32 } from '../src/half';
 import { WINDOW_FRAMES, logMel } from '../src/mel';
-import { Decoder, Encoder, type Backend } from '../src/ort';
+import { Decoder, Encoder, type Backend } from './ort';
 import { WasmDecoder } from '../src/wasm-decoder';
-import { errors, sum, type Errors } from '../src/score';
+import { errors, sum, type Errors } from './score';
 import { Tokenizer } from '../src/tokenizer';
 import { $, Bench, hubBytes, hubCached, hubJson, loadOrt, readWav, secs, type Failed } from './common';
 import { MODELS, TOKENIZER, type Dtype } from './models';

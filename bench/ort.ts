@@ -7,7 +7,7 @@
 // self-attention cache. On WebGPU the cache stays on the GPU (gpu-buffer outputs fed back).
 
 import type { InferenceSession, Tensor } from 'onnxruntime-web';
-import { asFloat32, fromHalf, toHalf } from './half';
+import { asFloat32, fromHalf, toHalf } from '../src/half';
 
 /** The ONNX Runtime module: which build (wasm, webgpu) is the caller's choice. */
 export type Ort = typeof import('onnxruntime-web');

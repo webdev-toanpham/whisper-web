@@ -12,7 +12,7 @@ import asyncifyWasm from 'onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?u
 import jsepMjs from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.mjs?url';
 import jsepWasm from 'onnxruntime-web/ort-wasm-simd-threaded.jsep.wasm?url';
 import { SAMPLE_RATE } from '../src/mel';
-import type { Ort } from '../src/ort';
+import type { Ort } from './ort';
 import { fileUrl, type HubFile } from './models';
 
 export const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;

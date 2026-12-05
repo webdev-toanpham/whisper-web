@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { greedy, looping } from '../src/greedy';
 import { fromHalf, toHalf } from '../src/half';
-import { errors, normalize } from '../src/score';
+import { errors, normalize } from '../bench/score';
 import { Tokenizer } from '../src/tokenizer';
 
 /** GPT-2's byte → printable character mapping, for building a vocabulary. */

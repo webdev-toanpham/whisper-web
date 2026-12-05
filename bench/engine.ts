@@ -8,7 +8,7 @@
 //        "plain" keeps the plain kernels where relaxed SIMD is (repeat ?run= for more)
 
 import { Whisper, type ModelName } from '../src/index';
-import { errors, sum, type Errors } from '../src/score';
+import { errors, sum, type Errors } from './score';
 import { $, Bench, readWav, secs, type Failed } from './common';
 
 interface Config {

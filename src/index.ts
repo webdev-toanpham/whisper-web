@@ -3,8 +3,9 @@
 // the page is cross-origin isolated.
 //
 //   const whisper = await Whisper.load({ model: 'phowhisper-base' });
-//   const { text } = await whisper.transcribe(samples); // 16 kHz mono Float32Array
+//   const { text, segments } = await whisper.transcribe(await decodeAudio(file));
 
+export { decodeAudio } from './audio';
 import type { Segment, TranscribeOptions, Transcript, TranscriptStats } from './engine';
 import { MODELS, type ModelFiles, type ModelName } from './models';
 import type { WorkerRequest, WorkerResponse } from './worker';

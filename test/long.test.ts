@@ -4,7 +4,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { describe, it } from 'vitest';
 import { Engine } from '../src/engine';
-import { errors } from '../src/score';
+import { errors } from '../bench/score';
 
 const M = process.env.WHISPER_MODELS ?? '';
 const EVAL = new URL('../bench/public/eval/', import.meta.url);

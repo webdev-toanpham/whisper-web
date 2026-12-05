@@ -8,17 +8,28 @@ Vietnamese speech recognition in the browser, with [PhoWhisper](https://huggingf
 - **Multithreaded where allowed.** It uses several threads when the page is cross-origin isolated, and one otherwise.
 - **Faster where relaxed SIMD is there** (Chrome, Edge, Firefox). Its int8 dot product does the same work in fewer instructions, with exactly the same results.
 
-**Status: work in progress.** The engine works, but the API may change and there is no npm package yet.
+**Status: 0.1.0, early.** The engine works on computers and phones, but the API may still change.
+
+## Install
+
+From GitHub (the `prepare` script builds `dist/`):
+
+```sh
+npm install github:webdev-toanpham/whisper-web#v0.1.0
+```
 
 ## Usage
 
 ```ts
-import { Whisper } from 'whisper-web';
+import { Whisper, decodeAudio } from 'whisper-web';
 
 const whisper = await Whisper.load({ model: 'phowhisper-base' });
-const { text, segments } = await whisper.transcribe(samples); // Float32Array, 16 kHz mono
+const samples = await decodeAudio(file); // a File, Blob or ArrayBuffer: WAV, MP3, AAC… → 16 kHz mono
+const { text, segments } = await whisper.transcribe(samples);
 // segments: [{ start: 0, end: 7.8, text: '…' }, …], in seconds
 ```
+
+`npm run demo` serves a page that transcribes a file or a recording from the microphone (`demo/`). It runs on the built library.
 
 - The engine runs in a worker, so the page stays responsive.
 - `Whisper.load()` downloads the model's files once, then reads them from the Cache API.
@@ -41,6 +52,8 @@ Cross-Origin-Embedder-Policy: require-corp
 ```
 
 Without them, the engine runs on one thread.
+
+**Bundlers.** `dist/` holds three modules: `index.js` (the page side), `worker.js` (the engine) and `helper.js` (its threads, started by `worker.js`). They start each other with `new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })`, which Vite, webpack 5 and Parcel follow. Without a bundler, serve the three files (and `chunks/`) side by side.
 
 | Model | Download | Memory | WER (FLEURS vi) | Best for |
 |---|---|---|---|---|
@@ -159,7 +172,7 @@ These led to the engine above.
 ## Next
 
 - **Word timestamps.** Today segments are timed, words are not.
-- **A build for bundlers**, and the npm package.
+- **The npm package.** Today, install from GitHub.
 
 ## Models and data
 
