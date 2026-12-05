@@ -130,17 +130,41 @@ What this says:
 - **Once the encoder is on WebGPU, the decoder takes most of the time.** On WebAssembly, its prompt step takes about 0.6 s. That step computes the cross-attention keys and values: about 21 GMAC, batched work like the encoder's. Each token then takes 16–37 ms.
 - **Decoder steps are overhead-bound on both backends.** A whisper-small step is about 140 M multiply-adds. On WebGPU, q4 is no faster than fp16, at 21 ms a token. With int8 weights, a step reads about 150 MB, about 2 ms of memory bandwidth on the M4. ONNX Runtime takes 16–37 ms on WebAssembly and 21 ms on WebGPU. That leaves room for kernels of our own.
 
-**iPhone 13 Pro Max:** to come.
+**iPhone 13 Pro Max, Safari 26.5**, 2 threads, 10 recordings:
+
+| Model | Encoder | Decoder | Encoder s | Prompt ms | ms/token | RTF | CER % | WER % |
+|---|---|---|---|---|---|---|---|---|
+| PhoWhisper-small | int8 wasm | int8 wasm | 5.46 | 692 | 36.2 | 0.666 | 5.8 | 9.5 |
+
+Only that pairing ran. Every pairing with the encoder on WebGPU, or with fp32 weights, crashed the page:
+
+| Encoder | Decoder | Where it crashed |
+|---|---|---|
+| whisper-small fp16 WebGPU | int8 wasm | in the decoder's first step, after the encoder had run (1.07 s). Lean sessions (below) did not help. |
+| whisper-small fp16 WebGPU | fp16 WebGPU | while creating the decoder's session |
+| PhoWhisper-small fp32 WebGPU | int8 wasm | not logged |
+| PhoWhisper-small int8 wasm | fp32 wasm | not logged |
+
+What this says:
+
+- **On phones, ONNX Runtime Web cannot hold an encoder and a decoder at once, unless both are int8 on the CPU.** While a session loads, its model is in memory several times: the downloaded bytes, the copy in WebAssembly memory, and the GPU's copy.
+- **The decoder on WebAssembly copies its cache at every step.** After the prompt step, its cross-attention keys and values (110 MB in fp32 for small) come out into JavaScript, and each later step copies them back in. That costs memory, and probably most of the 16–37 ms a token.
+- **What the bench does about memory:**
+  - It downloads a run's files in a page load of their own, before the run.
+  - `/lean` at the end of a `?run=` makes lean sessions: WebGPU buffers released after each run, no CPU memory arena or patterns, no prepacked weights.
+  - Neither was enough here.
+- **After a crash, the page's cached files were gone**, and the next run downloaded them again.
 
 ## Next
 
-- Measure transcription on the iPhone.
-- Find where the decoder's time goes on each backend.
-- Plan the library:
-  - fp16 encoder on WebGPU;
-  - the cross-attention keys and values computed with the encoder, on the GPU;
-  - decoder steps on the GPU or on own WebAssembly kernels, whichever is faster on phones.
-- An fp16 PhoWhisper (only fp32 and int8 ONNX files exist).
+- **Decoder steps on own WebAssembly kernels**, for phones above all:
+  - int8 weights held once, about 150 MB for small;
+  - the caches kept in place, with nothing copied at each step.
+
+  The arithmetic and memory traffic of a step need about 2–5 ms, against 16–37 ms with ONNX Runtime. Then ONNX Runtime only has to run the encoder, on WebGPU, which fits on the iPhone alone (0.99 s a window).
+- **The cross-attention keys and values** (the prompt step's 21 GMAC) computed with the encoder on the GPU, or with own kernels.
+- **PhoWhisper-base**, a lighter model for phones, to measure: accuracy against small, and speed.
+- **An fp16 PhoWhisper**: only fp32 and int8 ONNX files exist.
 
 ## Models and data
 

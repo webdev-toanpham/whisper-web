@@ -21,6 +21,8 @@ export interface WhisperModel {
   repo: string;
   revision: string;
   mels: number;
+  /** The decoder's layers, attention heads and head size. */
+  layers: number;
   heads: number;
   headDim: number;
   encoder: Partial<Record<Dtype, HubFile>>;
@@ -38,6 +40,7 @@ export const MODELS: Record<string, WhisperModel> = {
     repo: 'onnx-community/whisper-base',
     revision: '27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c',
     mels: 80,
+    layers: 6,
     heads: 8,
     headDim: 64,
     encoder: {
@@ -58,6 +61,7 @@ export const MODELS: Record<string, WhisperModel> = {
     repo: 'onnx-community/whisper-small',
     revision: '36050c46d777d46dc4b5f43f6d90574fc38f8732',
     mels: 80,
+    layers: 12,
     heads: 12,
     headDim: 64,
     encoder: {
@@ -78,6 +82,7 @@ export const MODELS: Record<string, WhisperModel> = {
     repo: 'huuquyet/PhoWhisper-small',
     revision: '515c6b55639f2944aa8b64f2b0268b41c944353c',
     mels: 80,
+    layers: 12,
     heads: 12,
     headDim: 64,
     encoder: {

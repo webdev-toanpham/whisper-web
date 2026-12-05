@@ -94,6 +94,16 @@ export async function hubBytes(repo: { repo: string; revision: string }, f: HubF
   return { bytes, downloaded: true };
 }
 
+/** Whether a file is in the Cache API already. */
+export async function hubCached(repo: { repo: string; revision: string }, f: HubFile): Promise<boolean> {
+  try {
+    const hit = await (await caches.open('whisper-web-bench')).match(fileUrl(repo, f));
+    return Number(hit?.headers.get('content-length') ?? f.size) === f.size && !!hit;
+  } catch {
+    return false;
+  }
+}
+
 export async function hubJson<T>(repo: { repo: string; revision: string }, f: HubFile): Promise<T> {
   return JSON.parse(new TextDecoder().decode((await hubBytes(repo, f)).bytes)) as T;
 }
@@ -187,6 +197,12 @@ export interface BenchPage<C, R> {
   /** One run from ?run=… */
   parseRun: (s: string) => C;
   run: (c: C, gpu: GpuInfo | null) => Promise<R>;
+  /**
+   * Before a run: downloads what it needs, if not cached yet. True if it did, and the run
+   * should go on in a fresh page: on a phone, the download's copies and the sessions do not
+   * fit in memory together.
+   */
+  prepare?: (c: C) => Promise<boolean>;
   /** A row of the results table. */
   row: (r: R | Failed<C>) => (string | number)[];
 }
@@ -219,6 +235,8 @@ export class Bench<C extends object, R extends object> {
     this.out.textContent += s + '\n';
     this.saved.log = [...this.saved.log, s].slice(-300);
     this.save();
+    // To the bench server too: when a phone's page crashes, its last lines say where.
+    fetch('/__results', { method: 'POST', body: JSON.stringify({ page: this.page.key, log: s }), keepalive: true }).catch(() => {});
   };
 
   /** Sends an event to the bench server (bench/results.jsonl), if it is there. */
@@ -283,9 +301,17 @@ export class Bench<C extends object, R extends object> {
     if (runs.length) return this.start(runs);
     for (const r of saved.results) this.addRow(r);
 
-    const next = saved.queue.shift();
+    const next = saved.queue[0];
     if (!next) return;
     if (!saved.log.includes(device)) this.log(device);
+    if (this.page.prepare) {
+      try {
+        if (await this.page.prepare(next)) return location.reload();
+      } catch (err) {
+        this.log(`  download failed: ${message(err)}`);
+      }
+    }
+    saved.queue.shift();
     saved.running = next;
     this.save();
     this.log(`run ${JSON.stringify(next)}`);

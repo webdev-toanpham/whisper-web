@@ -4,7 +4,7 @@
 //
 //   ?plan=computer|phone   queue a plan and run it      ?clear   forget the results first
 //   ?run=phowhisper-small/int8/wasm/int8/wasm/2/10   queue one run: model/encoder weights/
-//        backend/decoder weights/backend/threads/clips (repeat ?run= for more)
+//        backend/decoder weights/backend/threads/clips[/lean] (repeat ?run= for more)
 //
 // Timings: "encoder" and "prompt" (the decoder's first step, which computes the
 // cross-attention cache) are medians over the clips; ms/token is the median of the later
@@ -16,7 +16,7 @@ import { WINDOW_FRAMES, logMel } from '../src/mel';
 import { Decoder, Encoder, type Backend } from '../src/ort';
 import { errors, sum, type Errors } from '../src/score';
 import { Tokenizer } from '../src/tokenizer';
-import { $, Bench, hubBytes, hubJson, loadOrt, readWav, secs, type Failed } from './common';
+import { $, Bench, hubBytes, hubCached, hubJson, loadOrt, readWav, secs, type Failed } from './common';
 import { MODELS, TOKENIZER, type Dtype } from './models';
 
 interface Config {
@@ -27,6 +27,8 @@ interface Config {
   decEp: Backend;
   threads: number;
   clips: number;
+  /** Lean sessions (src/ort.ts): less memory, for phones. */
+  lean?: boolean;
 }
 
 interface Result extends Config {
@@ -106,9 +108,12 @@ async function runOne(c: Config, gpu: unknown): Promise<Result> {
   const tok = new Tokenizer(vocab, added);
 
   const t0 = performance.now();
-  const encoder = await Encoder.create(ort, (await hubBytes(m, encFile, bench.log)).bytes, c.encEp, m.mels, WINDOW_FRAMES);
-  const decoder = await Decoder.create(ort, (await hubBytes(m, decFile, bench.log)).bytes, c.decEp, { heads: m.heads, headDim: m.headDim });
+  const mem = { lean: c.lean };
+  const encoder = await Encoder.create(ort, (await hubBytes(m, encFile, bench.log)).bytes, c.encEp, m.mels, WINDOW_FRAMES, mem);
+  bench.log(`  encoder ready, ${Math.round(performance.now() - t0)} ms`);
+  const decoder = await Decoder.create(ort, (await hubBytes(m, decFile, bench.log)).bytes, c.decEp, { layers: m.layers, heads: m.heads, headDim: m.headDim }, mem);
   r.loadMs = Math.round(performance.now() - t0);
+  bench.log(`  decoder ready, ${r.loadMs} ms`);
 
   const prompt = ['<|startoftranscript|>', '<|vi|>', '<|transcribe|>', '<|notimestamps|>'].map((t) => tok.id(t));
   const eot = tok.id('<|endoftext|>');
@@ -127,8 +132,10 @@ async function runOne(c: Config, gpu: unknown): Promise<Result> {
       const ts = performance.now();
       const mel = logMel(samples, m.mels);
       const te = performance.now();
+      if (i === 0) bench.log('  first clip: encoder…');
       const states = await encoder.run(mel);
       const encMs = performance.now() - te;
+      if (i === 0) bench.log(`  first clip: encoder done, ${Math.round(encMs)} ms; decoder…`);
       if (i === 0) r.firstEncMs = Math.round(encMs);
       enc.push(encMs);
       const tokens = await greedy(
@@ -178,17 +185,28 @@ const bench = new Bench<Config, Result>({
   key: 'whisper-web-transcribe',
   plans: PLANS,
   parseRun: (s) => {
-    const [model, enc, encEp = 'wasm', dec = enc, decEp = encEp, threads = '2', clips = '10'] = s.split('/');
-    return cfg(model, enc as Dtype, encEp as Backend, dec as Dtype, decEp as Backend, Number(threads), Number(clips));
+    const [model, enc, encEp = 'wasm', dec = enc, decEp = encEp, threads = '2', clips = '10', mem] = s.split('/');
+    return { ...cfg(model, enc as Dtype, encEp as Backend, dec as Dtype, decEp as Backend, Number(threads), Number(clips)), ...(mem === 'lean' ? { lean: true } : {}) };
   },
   run: runOne,
+  prepare: async (c) => {
+    const m = MODELS[c.model];
+    let downloaded = false;
+    for (const f of [m?.encoder[c.enc], m?.decoder[c.dec]]) {
+      if (!f || (await hubCached(m, f))) continue;
+      bench.log(`  downloading ${f.path} first`);
+      await hubBytes(m, f, bench.log);
+      downloaded = true;
+    }
+    return downloaded;
+  },
   row: (r: Result | Failed<Config>) => {
     const ok = r as Result;
     return [
       r.model,
       `${r.enc} ${r.encEp}`,
       `${r.dec} ${r.decEp}`,
-      r.threads,
+      r.lean ? `${r.threads} lean` : r.threads,
       secs(ok.loadMs),
       secs(ok.encMs),
       ok.promptMs ?? '–',

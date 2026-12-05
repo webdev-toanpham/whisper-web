@@ -16,6 +16,23 @@ export type Backend = 'wasm' | 'webgpu';
 const inputType = (s: InferenceSession, name: string) =>
   (s as unknown as { inputMetadata?: { name: string; type?: string }[] }).inputMetadata?.find((m) => m.name === name)?.type ?? 'float32';
 
+/**
+ * Lean sessions keep less memory, for phones: WebGPU buffers are released after each run
+ * instead of kept for reuse; the CPU's memory arena and patterns are off; and weights are
+ * not prepacked (ONNX Runtime would keep a repacked copy of each MatMul's weights).
+ */
+export interface SessionMemory {
+  lean?: boolean;
+}
+
+function sessionOptions(backend: Backend, mem: SessionMemory = {}) {
+  return {
+    executionProviders: [backend === 'webgpu' && mem.lean ? { name: 'webgpu' as const, storageBufferCacheMode: 'lazyRelease' as const } : backend],
+    graphOptimizationLevel: 'all' as const,
+    ...(mem.lean ? { enableCpuMemArena: false, enableMemPattern: false, extra: { session: { disable_prepacking: '1' } } } : {}),
+  };
+}
+
 /** `t` (float32 or float16) as `type`, on the CPU. */
 function convert(ort: Ort, t: Tensor, type: string): Tensor {
   if (t.type === type) return t;
@@ -30,10 +47,9 @@ export class Encoder {
     private readonly mels: number,
   ) {}
 
-  static async create(ort: Ort, model: Uint8Array, backend: Backend, mels: number, frames: number): Promise<Encoder> {
+  static async create(ort: Ort, model: Uint8Array, backend: Backend, mels: number, frames: number, mem?: SessionMemory): Promise<Encoder> {
     const session = await ort.InferenceSession.create(model, {
-      executionProviders: [backend],
-      graphOptimizationLevel: 'all',
+      ...sessionOptions(backend, mem),
       freeDimensionOverrides: { batch_size: 1, feature_size: mels, encoder_sequence_length: frames },
     });
     return new Encoder(ort, session, mels);
@@ -52,8 +68,9 @@ export class Encoder {
   }
 }
 
-/** The decoder's shape: its layers' attention heads and their size. */
+/** The decoder's shape: its layers, and their attention heads and the heads' size. */
 export interface DecoderShape {
+  layers: number;
   heads: number;
   headDim: number;
 }
@@ -78,18 +95,14 @@ export class Decoder {
     this.cacheBranch = session.inputNames.includes('use_cache_branch');
   }
 
-  static async create(ort: Ort, model: Uint8Array, backend: Backend, shape: DecoderShape): Promise<Decoder> {
-    // Probe the outputs' names first: on WebGPU the cache stays on the GPU.
-    let session = await ort.InferenceSession.create(model, { executionProviders: [backend], graphOptimizationLevel: 'all' });
-    if (backend === 'webgpu') {
-      const present = session.outputNames.filter((n) => n.startsWith('present'));
-      await session.release();
-      session = await ort.InferenceSession.create(model, {
-        executionProviders: [backend],
-        graphOptimizationLevel: 'all',
-        preferredOutputLocation: Object.fromEntries(present.map((n) => [n, 'gpu-buffer' as const])),
-      });
-    }
+  static async create(ort: Ort, model: Uint8Array, backend: Backend, shape: DecoderShape, mem?: SessionMemory): Promise<Decoder> {
+    // On WebGPU the cache stays on the GPU. Its outputs are named by optimum's convention
+    // (one session only: on a phone, a second one at once does not fit).
+    const present = Array.from({ length: shape.layers }, (_, i) => ['decoder', 'encoder'].flatMap((a) => ['key', 'value'].map((kv) => `present.${i}.${a}.${kv}`))).flat();
+    const session = await ort.InferenceSession.create(model, {
+      ...sessionOptions(backend, mem),
+      ...(backend === 'webgpu' ? { preferredOutputLocation: Object.fromEntries(present.map((n) => [n, 'gpu-buffer' as const])) } : {}),
+    });
     return new Decoder(ort, session, backend, shape);
   }
 
