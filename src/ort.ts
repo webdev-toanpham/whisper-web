@@ -41,11 +41,15 @@ function convert(ort: Ort, t: Tensor, type: string): Tensor {
 }
 
 export class Encoder {
-  private constructor(
-    private readonly ort: Ort,
-    private readonly session: InferenceSession,
-    private readonly mels: number,
-  ) {}
+  private readonly ort: Ort;
+  private readonly session: InferenceSession;
+  private readonly mels: number;
+
+  private constructor(ort: Ort, session: InferenceSession, mels: number) {
+    this.ort = ort;
+    this.session = session;
+    this.mels = mels;
+  }
 
   static async create(ort: Ort, model: Uint8Array, backend: Backend, mels: number, frames: number, mem?: SessionMemory): Promise<Encoder> {
     const session = await ort.InferenceSession.create(model, {
@@ -82,13 +86,16 @@ export class Decoder {
   private readonly kvType: string;
   private readonly statesType: string;
   private readonly cacheBranch: boolean;
+  private readonly ort: Ort;
+  private readonly session: InferenceSession;
+  private readonly backend: Backend;
+  private readonly shape: DecoderShape;
 
-  private constructor(
-    private readonly ort: Ort,
-    private readonly session: InferenceSession,
-    private readonly backend: Backend,
-    private readonly shape: DecoderShape,
-  ) {
+  private constructor(ort: Ort, session: InferenceSession, backend: Backend, shape: DecoderShape) {
+    this.ort = ort;
+    this.session = session;
+    this.backend = backend;
+    this.shape = shape;
     this.pastNames = session.inputNames.filter((n) => n.startsWith('past_key_values.'));
     this.kvType = this.pastNames.length ? inputType(session, this.pastNames[0]) : 'float32';
     this.statesType = inputType(session, 'encoder_hidden_states');

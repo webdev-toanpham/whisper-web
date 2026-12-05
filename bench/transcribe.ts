@@ -4,7 +4,8 @@
 //
 //   ?plan=computer|phone   queue a plan and run it      ?clear   forget the results first
 //   ?run=phowhisper-small/int8/wasm/int8/wasm/2/10   queue one run: model/encoder weights/
-//        backend/decoder weights/backend/threads/clips[/lean] (repeat ?run= for more)
+//        backend/decoder weights/backend/threads/clips[/lean] (repeat ?run= for more).
+//        The decoder's backend can be "kernels": our own (wasm-decoder.ts), int8 only.
 //
 // Timings: "encoder" and "prompt" (the decoder's first step, which computes the
 // cross-attention cache) are medians over the clips; ms/token is the median of the later
@@ -12,19 +13,24 @@
 // shaders.
 
 import { greedy } from '../src/greedy';
+import { asFloat32 } from '../src/half';
 import { WINDOW_FRAMES, logMel } from '../src/mel';
 import { Decoder, Encoder, type Backend } from '../src/ort';
+import { WasmDecoder } from '../src/wasm-decoder';
 import { errors, sum, type Errors } from '../src/score';
 import { Tokenizer } from '../src/tokenizer';
 import { $, Bench, hubBytes, hubCached, hubJson, loadOrt, readWav, secs, type Failed } from './common';
 import { MODELS, TOKENIZER, type Dtype } from './models';
+
+/** Where the decoder runs: ONNX Runtime's backends, or our own kernels (int8 weights only). */
+type DecoderBackend = Backend | 'kernels';
 
 interface Config {
   model: string;
   enc: Dtype;
   encEp: Backend;
   dec: Dtype;
-  decEp: Backend;
+  decEp: DecoderBackend;
   threads: number;
   clips: number;
   /** Lean sessions (src/ort.ts): less memory, for phones. */
@@ -57,7 +63,7 @@ const median = (x: number[]) => {
 
 // ── Plans ─────────────────────────────────────────────────────────────────────────────
 
-const cfg = (model: string, enc: Dtype, encEp: Backend, dec: Dtype, decEp: Backend, threads: number, clips: number): Config => ({ model, enc, encEp, dec, decEp, threads, clips });
+const cfg = (model: string, enc: Dtype, encEp: Backend, dec: Dtype, decEp: DecoderBackend, threads: number, clips: number): Config => ({ model, enc, encEp, dec, decEp, threads, clips });
 const PW = 'phowhisper-small';
 const WS = 'whisper-small';
 const PLANS: Record<string, () => Config[]> = {
@@ -72,6 +78,9 @@ const PLANS: Record<string, () => Config[]> = {
       cfg(PW, 'int8', 'wasm', 'int8', 'wasm', t, n),
       cfg(PW, 'fp32', 'webgpu', 'int8', 'wasm', t, n),
       cfg(PW, 'fp32', 'webgpu', 'fp32', 'webgpu', t, n),
+      // our own decoder kernels
+      cfg(PW, 'fp32', 'webgpu', 'int8', 'kernels', t, n),
+      cfg(PW, 'int8', 'wasm', 'int8', 'kernels', t, n),
       // whisper-small (OpenAI): fp16 on WebGPU, and its decoders there
       cfg(WS, 'fp32', 'wasm', 'fp32', 'wasm', t, n),
       cfg(WS, 'fp16', 'webgpu', 'fp32', 'wasm', t, n),
@@ -82,7 +91,7 @@ const PLANS: Record<string, () => Config[]> = {
   },
   // WebAssembly only (Safari keeps WebGPU memory across reloads): WebGPU runs go in a new
   // tab each, with ?run=.
-  phone: () => [cfg(PW, 'int8', 'wasm', 'int8', 'wasm', 2, 10)],
+  phone: () => [cfg(PW, 'int8', 'wasm', 'int8', 'wasm', 2, 10), cfg(PW, 'int8', 'wasm', 'int8', 'kernels', 2, 10)],
 };
 
 // ── One run ───────────────────────────────────────────────────────────────────────────
@@ -94,6 +103,7 @@ async function runOne(c: Config, gpu: unknown): Promise<Result> {
   const decFile = m?.decoder[c.dec];
   if (!m || !encFile || !decFile) throw new Error('no such model file');
   const webgpu = c.encEp === 'webgpu' || c.decEp === 'webgpu';
+  if (c.decEp === 'kernels' && c.dec !== 'int8') throw new Error('our kernels take int8 decoders only');
   if (webgpu && !gpu) throw new Error('no WebGPU');
 
   const list = await fetch('./eval/eval.json');
@@ -111,7 +121,8 @@ async function runOne(c: Config, gpu: unknown): Promise<Result> {
   const mem = { lean: c.lean };
   const encoder = await Encoder.create(ort, (await hubBytes(m, encFile, bench.log)).bytes, c.encEp, m.mels, WINDOW_FRAMES, mem);
   bench.log(`  encoder ready, ${Math.round(performance.now() - t0)} ms`);
-  const decoder = await Decoder.create(ort, (await hubBytes(m, decFile, bench.log)).bytes, c.decEp, { layers: m.layers, heads: m.heads, headDim: m.headDim }, mem);
+  const decBytes = (await hubBytes(m, decFile, bench.log)).bytes;
+  const decoder = c.decEp === 'kernels' ? new WasmDecoder(decBytes) : await Decoder.create(ort, decBytes, c.decEp, { layers: m.layers, heads: m.heads, headDim: m.headDim }, mem);
   r.loadMs = Math.round(performance.now() - t0);
   bench.log(`  decoder ready, ${r.loadMs} ms`);
 
@@ -141,7 +152,14 @@ async function runOne(c: Config, gpu: unknown): Promise<Result> {
       const tokens = await greedy(
         async (ids, first) => {
           const t = performance.now();
-          const logits = first ? await decoder.start(states, ids) : await decoder.next(ids[0]);
+          const logits =
+            decoder instanceof WasmDecoder
+              ? first
+                ? decoder.start(asFloat32(states.type, states.data), ids)
+                : decoder.next(ids[0])
+              : first
+                ? await decoder.start(states, ids)
+                : await decoder.next(ids[0]);
           (first ? promptMs : tokenMs).push(performance.now() - t);
           return logits;
         },
@@ -161,7 +179,7 @@ async function runOne(c: Config, gpu: unknown): Promise<Result> {
       bench.log(`  ${i + 1}. ${(clipMs / 1000).toFixed(2)} s, ${tokens.length} tokens, CER ${((100 * e.charErrors) / e.chars).toFixed(1)}%: ${text}`);
     }
   } finally {
-    await decoder.release();
+    if (!(decoder instanceof WasmDecoder)) await decoder.release();
     await encoder.release();
   }
   const total = sum(errs);
@@ -186,7 +204,7 @@ const bench = new Bench<Config, Result>({
   plans: PLANS,
   parseRun: (s) => {
     const [model, enc, encEp = 'wasm', dec = enc, decEp = encEp, threads = '2', clips = '10', mem] = s.split('/');
-    return { ...cfg(model, enc as Dtype, encEp as Backend, dec as Dtype, decEp as Backend, Number(threads), Number(clips)), ...(mem === 'lean' ? { lean: true } : {}) };
+    return { ...cfg(model, enc as Dtype, encEp as Backend, dec as Dtype, decEp as DecoderBackend, Number(threads), Number(clips)), ...(mem === 'lean' ? { lean: true } : {}) };
   },
   run: runOne,
   prepare: async (c) => {
@@ -234,7 +252,7 @@ fill();
 
 $<HTMLButtonElement>('one').onclick = () =>
   bench.start([
-    cfg(select('model').value, select('enc').value as Dtype, select('encEp').value as Backend, select('dec').value as Dtype, select('decEp').value as Backend, Number(select('threads').value), Number($<HTMLInputElement>('clips').value) || 10),
+    cfg(select('model').value, select('enc').value as Dtype, select('encEp').value as Backend, select('dec').value as Dtype, select('decEp').value as DecoderBackend, Number(select('threads').value), Number($<HTMLInputElement>('clips').value) || 10),
   ]);
 $<HTMLButtonElement>('desktop').onclick = () => bench.start(PLANS.computer());
 $<HTMLButtonElement>('phone').onclick = () => bench.start(PLANS.phone());
