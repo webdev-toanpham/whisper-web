@@ -3,3 +3,7 @@ dist/
 # Made by `npm run sample` (macOS voice), not ours to publish
 bench/public/sample.wav
 .DS_Store
+# Downloaded by `npm run eval-data` (FLEURS, CC-BY-4.0)
+bench/public/eval/
+# Results the bench pages send to the dev server
+bench/results.jsonl

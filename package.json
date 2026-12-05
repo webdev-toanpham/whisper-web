@@ -28,6 +28,7 @@
   ],
   "scripts": {
     "bench": "vite --config bench/vite.config.js",
+    "eval-data": "node scripts/fetch-eval.mjs",
     "sample": "sh scripts/sample.sh",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"

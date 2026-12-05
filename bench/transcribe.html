@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>whisper-web transcription bench</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <h1>Whisper transcription bench</h1>
+    <p>FLEURS's Vietnamese recordings (<code>npm run eval-data</code>), transcribed end to end: log-mel, encoder, greedy decoding. Each run loads the page afresh.</p>
+    <p id="device"></p>
+    <div class="controls">
+      <select id="model"></select>
+      <label>encoder <select id="enc"></select> <select id="encEp"><option>wasm</option><option>webgpu</option></select></label>
+      <label>decoder <select id="dec"></select> <select id="decEp"><option>wasm</option><option>webgpu</option></select></label>
+      <label>threads <select id="threads"><option>1</option><option selected>2</option><option>4</option></select></label>
+      <label>clips <input id="clips" type="number" min="1" max="100" value="10" /></label>
+      <button id="one" class="primary">Run</button>
+    </div>
+    <div class="controls">
+      <button id="desktop">Plan: computer</button>
+      <button id="phone">Plan: phone</button>
+      <button id="stop">Stop</button>
+      <button id="copy">Copy JSON</button>
+      <button id="clear">Clear</button>
+    </div>
+    <div class="table">
+      <table>
+        <thead>
+          <tr>
+            <th>model</th>
+            <th>encoder</th>
+            <th>decoder</th>
+            <th>threads</th>
+            <th>load s</th>
+            <th>encoder s</th>
+            <th>prompt ms</th>
+            <th>ms/token</th>
+            <th>RTF</th>
+            <th>CER %</th>
+            <th>WER %</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <pre id="out"></pre>
+    <script type="module" src="./transcribe.ts"></script>
+  </body>
+</html>
