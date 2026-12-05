@@ -56,9 +56,9 @@ describe.skipIf(!ready)('WasmDecoder against ONNX Runtime', () => {
     const gen = json('generation_config.json');
     const encoder = await Encoder.create(O, new Uint8Array(readFileSync(`${M}/pw-encoder-int8.onnx`)), 'wasm', 80, 3000);
     const bytes = new Uint8Array(readFileSync(`${M}/pw-decoder-int8.onnx`));
-    const reference = await Decoder.create(O, bytes, 'wasm', { layers: 12, heads: 12, headDim: 64 });
     let t0 = performance.now();
     const own = new WasmDecoder(bytes);
+    const reference = await Decoder.create(O, bytes, 'wasm', own.shape);
     console.log(`WasmDecoder: loaded in ${Math.round(performance.now() - t0)} ms, ${(own.bytes / 1e6).toFixed(0)} MB`);
 
     const prompt = ['<|startoftranscript|>', '<|vi|>', '<|transcribe|>', '<|notimestamps|>'].map((t) => tok.id(t));

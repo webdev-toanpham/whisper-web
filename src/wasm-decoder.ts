@@ -13,8 +13,9 @@
 // so that the logits use the same int8 kernel. With 8 bits, as for the other layers, close
 // calls between two tokens sometimes went the other way.
 
-import { kernels, type Kernels } from './kernels';
 import { floats, readModel, scalar, uint8s } from './onnx';
+import { Exec, type Pool } from './pool';
+import { engineMemory, type EngineOptions } from './wasm-encoder';
 import { GraphWeights, placeWeights, type Linear } from './weights';
 
 const HEAD = 64;
@@ -124,8 +125,10 @@ export interface WasmDecoderOptions {
 }
 
 export class WasmDecoder {
-  private readonly k: Kernels;
-  private readonly memory: WebAssembly.Memory;
+  readonly memory: WebAssembly.Memory;
+  private exec: Exec;
+  private readonly scratch: number;
+  private readonly scBytes: number;
   private readonly layers: Layer[] = [];
   private readonly d: number;
   private readonly heads: number;
@@ -143,7 +146,6 @@ export class WasmDecoder {
   private readonly y: number;
   private readonly q: number;
   private readonly att: number;
-  private readonly sc: number;
   // In JavaScript
   private readonly h: Float32Array;
   private readonly a: Float32Array;
@@ -151,7 +153,7 @@ export class WasmDecoder {
   private t = 0;
 
   /** From an int8 ONNX decoder's bytes (they can be dropped afterwards). */
-  constructor(model: Uint8Array, options: WasmDecoderOptions = {}) {
+  constructor(model: Uint8Array, options: WasmDecoderOptions & EngineOptions = {}) {
     const g = new GraphWeights(readModel(model));
     const embedTokens = g.tensor('model.decoder.embed_tokens.weight_quantized');
     const embedScale = scalar(g.tensor('model.decoder.embed_tokens.weight_scale'));
@@ -189,9 +191,12 @@ export class WasmDecoder {
     this.y = alloc(Math.max(vocabRows, ffn) * 4);
     this.q = alloc(d * 4);
     this.att = alloc(d * 4);
-    this.sc = alloc((Math.max(this.frames, this.maxPositions) + 4) * 4);
-    this.memory = new WebAssembly.Memory({ initial: Math.ceil(size / 65536) + 1 });
-    this.k = kernels(this.memory);
+    const threads = Math.max(1, options.threads ?? 1);
+    const scratch = Exec.scratchBytes(threads, Math.max(this.frames, this.maxPositions));
+    this.scratch = alloc(scratch.bytes);
+    this.scBytes = scratch.scBytes;
+    this.memory = engineMemory(size, threads > 1);
+    this.exec = new Exec(this.memory, this.scratch, this.scBytes);
     const heap = this.memory.buffer;
 
     // Weights: ONNX's k × n int8 matrices, transposed into n rows of k
@@ -243,6 +248,11 @@ export class WasmDecoder {
     return this.vocab;
   }
 
+  /** Its layers, attention heads and heads' size. */
+  get shape(): { layers: number; heads: number; headDim: number } {
+    return { layers: this.layers.length, heads: this.heads, headDim: HEAD };
+  }
+
   /** Bytes the decoder holds (its weights and caches). */
   get bytes(): number {
     return this.memory.buffer.byteLength;
@@ -255,9 +265,14 @@ export class WasmDecoder {
     return quantize(x, n, new Int16Array(this.memory.buffer, this.xq, n));
   }
 
+  /** Runs on `pool` from now on (made with this memory as its memory `mem`). */
+  attach(pool: Pool, mem: number): void {
+    this.exec = new Exec(this.memory, this.scratch, this.scBytes, pool, mem);
+  }
+
   /** One row through a linear layer, into `dst` (plain) or a cache (head by head). */
   private linear(layer: Linear, xScale: number, dst: number, dstHead = 0): void {
-    this.k.qmm(this.xq, 1, layer.w, layer.n, layer.k, fround(xScale * layer.scale), layer.bias, dst, 0, dstHead, layer.zeroPoint);
+    this.exec.qmmCols(this.xq, 1, layer.w, layer.n, layer.k, fround(xScale * layer.scale), layer.bias, dst, 0, dstHead, layer.zeroPoint);
   }
 
   private view(at: number, n: number): Float32Array {
@@ -270,8 +285,8 @@ export class WasmDecoder {
     if (encoderStates.length !== frames * d) throw new Error(`decoder: encoder output of ${encoderStates.length} floats, expected ${frames} × ${d}`);
     const s = quantize(encoderStates, frames * d, new Int16Array(this.memory.buffer, this.xq, frames * d));
     for (const L of this.layers) {
-      this.k.qmm(this.xq, frames, L.crossK.w, d, d, fround(s * L.crossK.scale), 0, L.crossKeys, HEAD * 4, frames * HEAD * 4, L.crossK.zeroPoint);
-      this.k.qmm(this.xq, frames, L.crossV.w, d, d, fround(s * L.crossV.scale), L.crossV.bias, L.crossValues, HEAD * 4, frames * HEAD * 4, L.crossV.zeroPoint);
+      this.exec.qmmRows(this.xq, frames, L.crossK.w, d, d, fround(s * L.crossK.scale), 0, L.crossKeys, HEAD * 4, frames * HEAD * 4, L.crossK.zeroPoint);
+      this.exec.qmmRows(this.xq, frames, L.crossV.w, d, d, fround(s * L.crossV.scale), L.crossV.bias, L.crossValues, HEAD * 4, frames * HEAD * 4, L.crossV.zeroPoint);
     }
     this.t = 0;
     let logits: Float32Array | null = null;
@@ -305,7 +320,7 @@ export class WasmDecoder {
       for (let i = 0; i < d; i++) q[i] = fround(q[i] * this.qScale);
       this.linear(L.k, s, L.selfKeys + pos * HEAD * 4, selfHead);
       this.linear(L.v, s, L.selfValues + pos * HEAD * 4, selfHead);
-      this.k.attend(this.q, L.selfKeys, L.selfValues, pos + 1, heads, selfHead, this.att, this.sc);
+      this.exec.attendHeads(this.q, L.selfKeys, L.selfValues, pos + 1, heads, selfHead, this.att);
       s = this.quantizeIn(att);
       this.linear(L.out, s, this.y);
       for (let i = 0; i < d; i++) h[i] += y[i];
@@ -314,7 +329,7 @@ export class WasmDecoder {
       s = this.quantizeIn(a);
       this.linear(L.crossQ, s, this.q);
       for (let i = 0; i < d; i++) q[i] = fround(q[i] * this.qScale);
-      this.k.attend(this.q, L.crossKeys, L.crossValues, this.frames, heads, crossHead, this.att, this.sc);
+      this.exec.attendHeads(this.q, L.crossKeys, L.crossValues, this.frames, heads, crossHead, this.att);
       s = this.quantizeIn(att);
       this.linear(L.crossOut, s, this.y);
       for (let i = 0; i < d; i++) h[i] += y[i];

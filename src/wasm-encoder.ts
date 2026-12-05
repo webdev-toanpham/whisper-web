@@ -10,8 +10,9 @@
 //
 // Its memory: the weights once, as int8, and the activations of one window.
 
-import { kernels, quantParams, type Kernels } from './kernels';
+import { quantParams } from './kernels';
 import { readModel } from './onnx';
+import { Exec, type Pool } from './pool';
 import { GraphWeights, placeWeights, type Linear } from './weights';
 
 const HEAD = 64;
@@ -35,9 +36,22 @@ interface Layer {
 const fround = Math.fround;
 const pad16 = (n: number) => Math.ceil(n / 16) * 16;
 
+export interface EngineOptions {
+  /** Threads it will run on (a Pool's): its memory is then shared, with room for each thread. */
+  threads?: number;
+}
+
+/** A memory for an engine: shared (with a maximum, as threads need) or not. */
+export function engineMemory(bytes: number, shared: boolean): WebAssembly.Memory {
+  const pages = Math.ceil(bytes / 65536) + 1;
+  return shared ? new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true }) : new WebAssembly.Memory({ initial: pages });
+}
+
 export class WasmEncoder {
-  private readonly k: Kernels;
-  private readonly memory: WebAssembly.Memory;
+  readonly memory: WebAssembly.Memory;
+  private exec: Exec;
+  private readonly scratch: number;
+  private readonly scBytes: number;
   readonly d: number;
   readonly mels: number;
   /** Input frames (3000) and output positions (1500). */
@@ -63,11 +77,9 @@ export class WasmEncoder {
   private readonly att: number;
   private readonly y: number;
   private readonly f: number;
-  private readonly sc: number;
-  private readonly mm: number;
 
   /** From an int8 ONNX encoder's bytes (they can be dropped afterwards). */
-  constructor(model: Uint8Array) {
+  constructor(model: Uint8Array, options: EngineOptions = {}) {
     const g = new GraphWeights(readModel(model));
     const positions = g.tensor('embed_positions.weight');
     [this.positions, this.d] = positions.dims;
@@ -105,10 +117,12 @@ export class WasmEncoder {
     this.att = alloc(Math.max(T * d * 4, frames * d * 2)); // also conv1's quantized output
     this.y = alloc(T * d * 4);
     this.f = alloc(Math.max(T * ffn, frames * d) * 4); // also conv1's output
-    this.sc = alloc((T + 4) * 4);
-    this.mm = alloc(16);
-    this.memory = new WebAssembly.Memory({ initial: Math.ceil(size / 65536) + 1 });
-    this.k = kernels(this.memory);
+    const threads = Math.max(1, options.threads ?? 1);
+    const scratch = Exec.scratchBytes(threads, T);
+    this.scratch = alloc(scratch.bytes);
+    this.scBytes = scratch.scBytes;
+    this.memory = engineMemory(size, threads > 1);
+    this.exec = new Exec(this.memory, this.scratch, this.scBytes);
     const heap = this.memory.buffer;
 
     let bias = biasAt;
@@ -169,18 +183,22 @@ export class WasmEncoder {
     return this.memory.buffer.byteLength;
   }
 
+  /** Runs on `pool` from now on (made with this memory as its memory `mem`). */
+  attach(pool: Pool, mem: number): void {
+    this.exec = new Exec(this.memory, this.scratch, this.scBytes, pool, mem);
+  }
+
   /** x[0, n) quantized as DynamicQuantizeLinear does, into this.x (minus the zero point); returns the scale. */
   private quantize(x: number, n: number, out = this.x): number {
-    this.k.minmax(x, n, this.mm);
-    const [lo, hi] = new Float32Array(this.memory.buffer, this.mm, 2);
+    const [lo, hi] = this.exec.minmax(x, n);
     const { scale, zp } = quantParams(lo, hi);
     if (scale === 0) new Int16Array(this.memory.buffer, out, n).fill(0);
-    else this.k.quant(x, n, scale, zp, out);
+    else this.exec.quant(x, n, scale, zp, out);
     return scale;
   }
 
   private matmul(L: Linear, rows: number, xScale: number, dst: number, dstRow: number, dstHead = 0, x = this.x): void {
-    this.k.qmm(x, rows, L.w, L.n, L.k, fround(xScale * L.scale), L.bias, dst, dstRow, dstHead, L.zeroPoint);
+    this.exec.qmmRows(x, rows, L.w, L.n, L.k, fround(xScale * L.scale), L.bias, dst, dstRow, dstHead, L.zeroPoint);
   }
 
   /** The encoder's output for one window's log-mel ([mels][frames]): [positions][d] floats, a view valid until the next run. */
@@ -188,7 +206,7 @@ export class WasmEncoder {
     const { d, ffn, frames, positions: T, mels, heads } = this;
     if (mel.length !== mels * frames) throw new Error(`encoder: log-mel of ${mel.length} floats, expected ${mels} × ${frames}`);
     const heap = this.memory.buffer;
-    const k = this.k;
+    const k = this.exec;
 
     // conv1: [mels][frames] → [frames][d]
     new Float32Array(heap, this.f, mel.length).set(mel);
@@ -229,7 +247,7 @@ export class WasmEncoder {
       this.matmul(L.q, T, s, this.q, d * 4);
       this.matmul(L.k, T, s, this.keys, HEAD * 4, headStride);
       this.matmul(L.v, T, s, this.values, HEAD * 4, headStride);
-      for (let r = 0; r < T; r++) k.attend(this.q + r * d * 4, this.keys, this.values, T, heads, headStride, this.att + r * d * 4, this.sc);
+      k.attendRows(this.q, this.keys, this.values, T, heads, headStride, this.att, T, d * 4);
       s = this.quantize(this.att, T * d);
       this.matmul(L.out, T, s, this.y, d * 4);
       k.add(this.h, this.y, T * d);
