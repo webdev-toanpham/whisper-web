@@ -3,7 +3,8 @@
 // cross-origin isolated (a pool of helper workers, pool.ts), else on one.
 
 import { greedy } from './greedy';
-import { HOP, WINDOW_FRAMES, WINDOW_SAMPLES, logMel } from './mel';
+import { HOP, SAMPLE_RATE, WINDOW_FRAMES, logMel } from './mel';
+import { frameEnergy, isSilent, silenceLevel, splitAudio, type SplitOptions } from './segment';
 import { Pool } from './pool';
 import { Tokenizer } from './tokenizer';
 import { WasmDecoder } from './wasm-decoder';
@@ -31,7 +32,14 @@ export interface TranscriptStats {
   totalMs: number;
 }
 
-export interface TranscribeOptions {
+/** A stretch of the audio and its text; times in seconds. */
+export interface Segment {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface TranscribeOptions extends SplitOptions {
   /**
    * How long each window is: the audio's length plus this much silence, in seconds (default 1),
    * or 'full': 30 s, as Whisper was trained. Windows of long audio are 30 s either way.
@@ -40,10 +48,14 @@ export interface TranscribeOptions {
    * the same accuracy for phowhisper-base and a WER 0.5 points higher for phowhisper-small.
    */
   window?: 'full' | number;
+  /** Each segment as soon as it is transcribed (long audio). */
+  onSegment?: (segment: Segment) => void;
 }
 
 export interface Transcript {
   text: string;
+  /** Windows of at most 30 s, cut at pauses; silent ones are left out. */
+  segments: Segment[];
   stats: TranscriptStats;
 }
 
@@ -109,15 +121,18 @@ export class Engine {
     const t0 = performance.now();
     const stats: TranscriptStats = { audioMs: (audio.length / 16) | 0, windows: 0, melMs: 0, encoderMs: 0, promptMs: 0, tokens: 0, tokenMs: 0, totalMs: 0 };
     const tokenMs: number[] = [];
-    const texts: string[] = [];
+    const segments: Segment[] = [];
     const tok = this.tokenizer;
-    for (let start = 0; start < Math.max(audio.length, 1); start += WINDOW_SAMPLES) {
+    const energy = frameEnergy(audio);
+    const level = silenceLevel(energy);
+    for (const span of splitAudio(audio, options, energy)) {
+      if (isSilent(energy, span, level)) continue;
       stats.windows++;
       let t = performance.now();
-      const segment = audio.subarray(start, start + WINDOW_SAMPLES);
+      const samples = audio.subarray(span.start, span.end);
       // an even number of frames, at most 30 s
-      const frames = window === 'full' ? WINDOW_FRAMES : Math.min(WINDOW_FRAMES, Math.max(2, 2 * Math.ceil((segment.length + window * 16000) / (2 * HOP))));
-      const mel = logMel(segment, this.encoder.mels, frames);
+      const frames = window === 'full' ? WINDOW_FRAMES : Math.min(WINDOW_FRAMES, Math.max(2, 2 * Math.ceil((samples.length + window * SAMPLE_RATE) / (2 * HOP))));
+      const mel = logMel(samples, this.encoder.mels, frames);
       stats.melMs += performance.now() - t;
       t = performance.now();
       const states = this.encoder.run(mel);
@@ -133,12 +148,15 @@ export class Engine {
         },
         { prompt: this.prompt, eot: tok.id('<|endoftext|>'), vocab: tok.size, maxTokens: 220, suppress: this.generation.suppress_tokens, beginSuppress: this.generation.begin_suppress_tokens, firstSpecial: tok.firstSpecial },
       );
-      texts.push(tok.decode(tokens).trim());
+      const segment = { start: span.start / SAMPLE_RATE, end: span.end / SAMPLE_RATE, text: tok.decode(tokens).trim() };
+      if (!segment.text) continue;
+      segments.push(segment);
+      options.onSegment?.(segment);
     }
     stats.tokens = tokenMs.length + stats.windows;
     stats.tokenMs = median(tokenMs);
     stats.totalMs = performance.now() - t0;
-    return { text: texts.filter(Boolean).join(' '), stats };
+    return { text: segments.map((s) => s.text).join(' '), segments, stats };
   }
 
   dispose(): void {

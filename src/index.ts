@@ -5,11 +5,11 @@
 //   const whisper = await Whisper.load({ model: 'phowhisper-base' });
 //   const { text } = await whisper.transcribe(samples); // 16 kHz mono Float32Array
 
-import type { TranscribeOptions, Transcript, TranscriptStats } from './engine';
+import type { Segment, TranscribeOptions, Transcript, TranscriptStats } from './engine';
 import { MODELS, type ModelFiles, type ModelName } from './models';
 import type { WorkerRequest, WorkerResponse } from './worker';
 
-export { MODELS, type ModelFiles, type ModelName, type TranscribeOptions, type Transcript, type TranscriptStats };
+export { MODELS, type ModelFiles, type ModelName, type Segment, type TranscribeOptions, type Transcript, type TranscriptStats };
 
 export interface LoadOptions {
   /** A model by name, or its files (default: phowhisper-base). */
@@ -37,7 +37,7 @@ export class Whisper {
   readonly relaxedSimd: boolean;
   private readonly worker: Worker;
   private next = 1;
-  private readonly waiting = new Map<number, { resolve: (t: Transcript) => void; reject: (e: Error) => void }>();
+  private readonly waiting = new Map<number, { resolve: (t: Transcript) => void; reject: (e: Error) => void; onSegment?: (s: Segment) => void }>();
 
   private constructor(worker: Worker, threads: number, bytes: number, relaxedSimd: boolean) {
     this.worker = worker;
@@ -46,11 +46,12 @@ export class Whisper {
     this.relaxedSimd = relaxedSimd;
     worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
       const msg = e.data;
-      if (msg.type !== 'result' && msg.type !== 'error') return;
+      if (msg.type !== 'result' && msg.type !== 'error' && msg.type !== 'segment') return;
       const job = this.waiting.get(msg.id);
       if (!job) return;
+      if (msg.type === 'segment') return job.onSegment?.(msg.segment);
       this.waiting.delete(msg.id);
-      if (msg.type === 'result') job.resolve({ text: msg.text, stats: msg.stats });
+      if (msg.type === 'result') job.resolve({ text: msg.text, segments: msg.segments, stats: msg.stats });
       else job.reject(new Error(msg.message));
     };
   }
@@ -81,9 +82,10 @@ export class Whisper {
   /** The text of `audio`: 16 kHz mono samples (copied). */
   transcribe(audio: Float32Array, options: TranscribeOptions = {}): Promise<Transcript> {
     const id = this.next++;
+    const { onSegment, ...rest } = options;
     return new Promise((resolve, reject) => {
-      this.waiting.set(id, { resolve, reject });
-      const msg: WorkerRequest = { type: 'transcribe', id, audio: audio.slice(), options };
+      this.waiting.set(id, { resolve, reject, onSegment });
+      const msg: WorkerRequest = { type: 'transcribe', id, audio: audio.slice(), options: rest, segments: !!onSegment };
       this.worker.postMessage(msg, [msg.audio.buffer]);
     });
   }

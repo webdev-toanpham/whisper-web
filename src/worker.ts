@@ -3,7 +3,7 @@
 // (cached), builds the engine, and transcribes what it is sent. Its helper workers (helper.ts),
 // when the page is cross-origin isolated, are its own.
 
-import { Engine, type TranscribeOptions, type Transcript } from './engine';
+import { Engine, type Segment, type TranscribeOptions, type Transcript } from './engine';
 import { fetchFile } from './files';
 import type { ModelFiles } from './models';
 
@@ -12,13 +12,14 @@ declare const self: DedicatedWorkerGlobalScope;
 /** Page → worker. */
 export type WorkerRequest =
   | { type: 'load'; model: ModelFiles; threads: number; cache: string | false; relaxed?: boolean }
-  | { type: 'transcribe'; id: number; audio: Float32Array; options: TranscribeOptions };
+  | { type: 'transcribe'; id: number; audio: Float32Array; options: Omit<TranscribeOptions, 'onSegment'>; segments: boolean };
 
 /** Worker → page. */
 export type WorkerResponse =
   | { type: 'progress'; loaded: number; total: number }
   | { type: 'ready'; threads: number; bytes: number; relaxed: boolean }
   | { type: 'load-error'; message: string }
+  | { type: 'segment'; id: number; segment: Segment }
   | ({ type: 'result'; id: number } & Transcript)
   | { type: 'error'; id: number; message: string };
 
@@ -59,11 +60,12 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     load(msg.model, msg.threads, msg.cache, msg.relaxed).catch((err) => post({ type: 'load-error', message: message(err) }));
     return;
   }
-  const { id, audio, options } = msg;
+  const { id, audio, options, segments } = msg;
   queue = queue.then(async () => {
     if (!engine) return post({ type: 'error', id, message: 'not loaded' });
     try {
-      post({ type: 'result', id, ...(await engine.transcribe(audio, options)) });
+      const onSegment = segments ? (segment: Segment) => post({ type: 'segment', id, segment }) : undefined;
+      post({ type: 'result', id, ...(await engine.transcribe(audio, { ...options, onSegment })) });
     } catch (err) {
       post({ type: 'error', id, message: message(err) });
     }

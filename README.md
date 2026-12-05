@@ -16,12 +16,14 @@ Vietnamese speech recognition in the browser, with [PhoWhisper](https://huggingf
 import { Whisper } from 'whisper-web';
 
 const whisper = await Whisper.load({ model: 'phowhisper-base' });
-const { text, stats } = await whisper.transcribe(samples); // Float32Array, 16 kHz mono
+const { text, segments } = await whisper.transcribe(samples); // Float32Array, 16 kHz mono
+// segments: [{ start: 0, end: 7.8, text: '…' }, …], in seconds
 ```
 
 - The engine runs in a worker, so the page stays responsive.
 - `Whisper.load()` downloads the model's files once, then reads them from the Cache API.
-- Audio longer than 30 seconds is transcribed 30 seconds at a time.
+- **Long audio** is cut into windows at pauses: 300 ms of silence or more, once a window holds 5 s. A window with no pause by 30 s is cut at its quietest moment after 20 s. Silent stretches are skipped, since Whisper tends to make up words on silence.
+- Each window comes back as a segment with its start and end. Pass `onSegment` to `transcribe()` to get each segment as soon as it is ready.
 - Shorter audio gets a window as long as itself plus 1 s of silence, rather than Whisper's full 30 seconds. On recordings of about 12 seconds that is twice as fast. Pass `{ window: 'full' }` to `transcribe()` for 30-second windows, a little more accurate with `phowhisper-small` (below).
 
 Options:
@@ -86,6 +88,16 @@ FLEURS's Vietnamese test set (`npm run eval-data`), greedy decoding, the engine 
 
 - **The cross-attention cache is int8**, with a scale per row of 64. That is a quarter of the memory, 28 MB instead of 110 for small. Its scores are computed in int32, with the query quantized to 16 bits. On 60 recordings it changed little: base WER 17.7 → 17.8%, small 13.7 → 13.6%. The figures in the table above were measured before this change: 160 and 440 MB, now 140 and 360.
 
+- **Long audio.** We joined 30 FLEURS recordings with 0.3 s of silence between them (393 s), and transcribed them three ways with base:
+
+| Windows | Segments | WER % |
+|---|---|---|
+| every 30 s | 14 | 49.8 |
+| at pauses | 39 | **26.4** |
+| each recording alone | 30 | 29.0 |
+
+  Cutting every 30 s cuts words in two. Worse, PhoWhisper often stops after the first sentence of a long window: it was trained on single utterances.
+
 ### How it compares with ONNX Runtime Web
 
 On the same int8 files:
@@ -130,6 +142,7 @@ Tests: `npm test`. The engine's tests against ONNX Runtime also need `WHISPER_MO
   - The two convolutions are computed as matrix products.
   - The decoder keeps its cross-attention cache as int8 (`rowquant`, `attend8`).
 - **`src/pool.ts`**: the threads. Helper workers share the engine's memory and each takes a slice of every step: rows of a matrix product, query rows or heads of attention. They meet through Atomics, so handing out a step costs microseconds.
+- **`src/segment.ts`**: long audio cut at pauses, and silent stretches found, by the energy of each 10 ms frame.
 - **`src/engine.ts`, `src/worker.ts`, `src/index.ts`**: the engine, its worker, and the API.
 
 ### Earlier findings (ONNX Runtime Web)
@@ -145,7 +158,7 @@ These led to the engine above.
 
 ## Next
 
-- **Long audio.** Today windows are cut every 30 seconds; cut them at pauses instead, and add timestamps.
+- **Word timestamps.** Today segments are timed, words are not.
 - **A build for bundlers**, and the npm package.
 
 ## Models and data
