@@ -7,6 +7,8 @@
 // memory, and results are kept in localStorage: when a phone kills the page (out of
 // memory), the run shows as crashed rather than taking the earlier results with it.
 //   ?plan=computer|phone   queue a plan and run it      ?clear   forget the results first
+//   ?run=whisper-small/fp16/webgpu/2/3   queue one run: model/weights/backend/threads/runs
+//                                        (repeat ?run= for more)
 //
 // SNR: the encoder's output against the fp32 weights' on WebAssembly (run first, in the
 // plans), on the same input: bench/public/sample.wav if present (`npm run sample`), else a
@@ -138,19 +140,17 @@ const PLANS: Record<string, () => Config[]> = {
     plan.push(cfg('phowhisper-small', 'fp32', 'wasm', t), cfg('phowhisper-small', 'int8', 'wasm', t), cfg('phowhisper-small', 'fp32', 'webgpu', t));
     return plan;
   },
-  // No fp32 whisper-small: 350 MB, and the computer's SNR says the same.
+  // WebAssembly only: Safari keeps WebGPU memory across reloads, so after a few WebGPU
+  // sessions in one tab the next crashes. Run each WebGPU configuration in a new tab
+  // instead, with ?run=whisper-small/fp16/webgpu. No fp32 whisper-small: 350 MB, and the
+  // computer's SNR says the same.
   phone: () => [
     cfg('whisper-base', 'fp32', 'wasm', 2),
     cfg('whisper-base', 'int8', 'wasm', 1),
     cfg('whisper-base', 'int8', 'wasm', 2),
     cfg('whisper-base', 'int8', 'wasm', 4),
-    cfg('whisper-base', 'fp16', 'webgpu', 2),
-    cfg('whisper-base', 'q4', 'webgpu', 2),
-    cfg('whisper-base', 'fp32', 'webgpu', 2),
     cfg('whisper-small', 'int8', 'wasm', 2),
     cfg('whisper-small', 'int8', 'wasm', 4),
-    cfg('whisper-small', 'fp16', 'webgpu', 2),
-    cfg('whisper-small', 'q4', 'webgpu', 2),
   ],
 };
 
@@ -454,6 +454,11 @@ async function main() {
   }
   const plan = params.get('plan');
   if (plan && PLANS[plan]) return start(PLANS[plan]());
+  const runs = params.getAll('run').map((s) => {
+    const [model, dtype, ep = 'webgpu', threads = '2', n = '3'] = s.split('/');
+    return cfg(model, dtype as Dtype, ep as Ep, Number(threads), Number(n));
+  });
+  if (runs.length) return start(runs);
   for (const r of saved.results) addRow(r);
 
   const next = saved.queue.shift();
