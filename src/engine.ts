@@ -76,11 +76,14 @@ export class Engine {
     this.prompt = ['<|startoftranscript|>', '<|vi|>', '<|transcribe|>', '<|notimestamps|>'].map((t) => this.tokenizer.id(t));
   }
 
-  /** `threads` threads (fewer if the page cannot share memory); `spawn` makes a helper worker (helper.ts). */
-  static async create(files: EngineFiles, threads: number, spawn?: () => Worker): Promise<Engine> {
+  /**
+   * `threads` threads (fewer if the page cannot share memory); `spawn` makes a helper worker
+   * (helper.ts). `relaxed`: relaxed SIMD's kernels where there are some (default).
+   */
+  static async create(files: EngineFiles, threads: number, spawn?: () => Worker, relaxed?: boolean): Promise<Engine> {
     const n = canShareMemory() && spawn ? Math.max(1, threads) : 1;
-    const encoder = new WasmEncoder(files.encoder, { threads: n });
-    const decoder = new WasmDecoder(files.decoder, { threads: n });
+    const encoder = new WasmEncoder(files.encoder, { threads: n, relaxed });
+    const decoder = new WasmDecoder(files.decoder, { threads: n, relaxed });
     let pool: Pool | null = null;
     if (n > 1) {
       pool = await Pool.create(n, [encoder.memory, decoder.memory], spawn!);
@@ -93,6 +96,11 @@ export class Engine {
   /** Bytes the encoder and decoder hold. */
   get bytes(): number {
     return this.encoder.bytes + this.decoder.bytes;
+  }
+
+  /** Whether it runs relaxed SIMD's kernels. */
+  get relaxed(): boolean {
+    return this.encoder.relaxed;
   }
 
   /** The text of `audio` (16 kHz mono). */

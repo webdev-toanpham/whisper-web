@@ -14,9 +14,10 @@
 // calls between two tokens sometimes went the other way.
 
 import { floats, readModel, scalar, uint8s } from './onnx';
-import { Exec, type Pool } from './pool';
+import { RELAXED_SIMD, quantParams } from './kernels';
+import { Exec, type Runner } from './pool';
 import { engineMemory, type EngineOptions } from './wasm-encoder';
-import { GraphWeights, placeWeights, type Linear } from './weights';
+import { GraphWeights, placeWeights, writeRowSums, type Linear } from './weights';
 
 const HEAD = 64;
 
@@ -95,6 +96,32 @@ export function quantizeFine(x: Float32Array, n: number, out: Int16Array): numbe
   return scale;
 }
 
+/**
+ * Quantizes x[0, n) as quantize() does, writing q split in two bytes, hi = q >> 7 and
+ * lo = q & 127 (for qmmr). Returns the scale and zero point.
+ */
+export function quantizeSplit(x: Float32Array, n: number, hi: Uint8Array, lo: Uint8Array): { scale: number; zp: number } {
+  let min = 0;
+  let max = 0;
+  for (let i = 0; i < n; i++) {
+    const v = x[i];
+    if (v < min) min = v;
+    else if (v > max) max = v;
+  }
+  const p = quantParams(min, max);
+  if (p.scale === 0) {
+    hi.fill(0, 0, n);
+    lo.fill(0, 0, n);
+    return p;
+  }
+  for (let i = 0; i < n; i++) {
+    const q = Math.min(255, Math.max(0, roundEven(fround(x[i] / p.scale)) + p.zp));
+    hi[i] = q >> 7;
+    lo[i] = q & 127;
+  }
+  return p;
+}
+
 /** erf, Abramowitz and Stegun 7.1.26 (error under 1.5e-7). */
 function erf(x: number): number {
   const s = x < 0 ? -1 : 1;
@@ -141,6 +168,10 @@ export class WasmDecoder {
   private readonly positions: Float32Array;
   private readonly embed: Linear;
   private readonly embedZero: number;
+  private readonly relaxed: boolean;
+  /** Activations' room: int16 (qmm), or two byte arrays of xElems (qmmr), and their zero point. */
+  private readonly xElems: number;
+  private zx = 0;
   // Buffers in the kernels' memory
   private readonly xq: number;
   private readonly y: number;
@@ -181,15 +212,18 @@ export class WasmDecoder {
       size += Math.ceil(bytes / 16) * 16;
       return at;
     };
-    const plan = { layers: [] as { w: number[]; bias: number[]; caches: number[] }[] };
+    const plan = { layers: [] as { w: number[]; bias: number[]; caches: number[]; sums: number[] }[] };
     for (let l = 0; l < layers; l++) {
       const w = [d * d, d * d, d * d, d * d, d * d, d * d, d * d, d * d, ffn * d, d * ffn].map(alloc);
       const bias = [d, d, d, d, d, d, ffn, d].map((n) => alloc(n * 4));
       const caches = [this.maxPositions, this.maxPositions, this.frames, this.frames].map((n) => alloc(this.heads * n * HEAD * 4));
-      plan.layers.push({ w, bias, caches });
+      const sums = [d, d, d, d, d, d, d, d, ffn, d].map((n) => alloc(n * 4));
+      plan.layers.push({ w, bias, caches, sums });
     }
     const embedAt = alloc(vocabRows * d);
-    this.xq = alloc(Math.max(this.frames * d, ffn) * 2);
+    const embedSums = alloc(vocabRows * 4);
+    this.xElems = Math.max(this.frames * d, ffn);
+    this.xq = alloc(this.xElems * 2);
     this.y = alloc(Math.max(vocabRows, ffn) * 4);
     this.q = alloc(d * 4);
     this.att = alloc(d * 4);
@@ -199,35 +233,36 @@ export class WasmDecoder {
     this.scBytes = scratch.scBytes;
     this.memory = engineMemory(size, threads > 1);
     this.exec = new Exec(this.memory, this.scratch, this.scBytes);
+    this.relaxed = (options.relaxed ?? RELAXED_SIMD) && this.exec.relaxed;
     const heap = this.memory.buffer;
 
     // Weights: ONNX's k × n int8 matrices, transposed into n rows of k
-    const place = (at: number, path: string, biasName: string | null, biasAt: number): Linear => {
+    const place = (at: number, path: string, biasName: string | null, biasAt: number, sumsAt: number): Linear => {
       const { weights, zeroPoint, scale } = g.quantized(`/model/decoder/${path}/MatMul`);
       const [k, n] = weights.dims;
       const placed = placeWeights(heap, at, weights, zeroPoint, n, k, k, (j, i) => i * n + j);
       if (biasName) new Float32Array(heap, biasAt, n).set(floats(g.tensor(biasName)));
-      return { w: at, n, k, scale, zeroPoint: placed.zeroPoint, bias: biasName ? biasAt : 0 };
+      return { w: at, n, k, scale, zeroPoint: placed.zeroPoint, bias: biasName ? biasAt : 0, wsum: writeRowSums(heap, at, n, k, sumsAt) };
     };
     const norm = (name: string): Norm => ({ gamma: floats(g.tensor(`${name}.weight`)).slice(), beta: floats(g.tensor(`${name}.bias`)).slice() });
     for (let l = 0; l < layers; l++) {
-      const { w, bias, caches } = plan.layers[l];
+      const { w, bias, caches, sums } = plan.layers[l];
       const p = `layers.${l}`;
       const m = `model.decoder.layers.${l}`;
       this.layers.push({
         selfNorm: norm(`${m}.self_attn_layer_norm`),
-        q: place(w[0], `${p}/self_attn/q_proj`, `${m}.self_attn.q_proj.bias`, bias[0]),
-        k: place(w[1], `${p}/self_attn/k_proj`, null, 0),
-        v: place(w[2], `${p}/self_attn/v_proj`, `${m}.self_attn.v_proj.bias`, bias[1]),
-        out: place(w[3], `${p}/self_attn/out_proj`, `${m}.self_attn.out_proj.bias`, bias[2]),
+        q: place(w[0], `${p}/self_attn/q_proj`, `${m}.self_attn.q_proj.bias`, bias[0], sums[0]),
+        k: place(w[1], `${p}/self_attn/k_proj`, null, 0, sums[1]),
+        v: place(w[2], `${p}/self_attn/v_proj`, `${m}.self_attn.v_proj.bias`, bias[1], sums[2]),
+        out: place(w[3], `${p}/self_attn/out_proj`, `${m}.self_attn.out_proj.bias`, bias[2], sums[3]),
         crossNorm: norm(`${m}.encoder_attn_layer_norm`),
-        crossQ: place(w[4], `${p}/encoder_attn/q_proj`, `${m}.encoder_attn.q_proj.bias`, bias[3]),
-        crossK: place(w[5], `${p}/encoder_attn/k_proj`, null, 0),
-        crossV: place(w[6], `${p}/encoder_attn/v_proj`, `${m}.encoder_attn.v_proj.bias`, bias[4]),
-        crossOut: place(w[7], `${p}/encoder_attn/out_proj`, `${m}.encoder_attn.out_proj.bias`, bias[5]),
+        crossQ: place(w[4], `${p}/encoder_attn/q_proj`, `${m}.encoder_attn.q_proj.bias`, bias[3], sums[4]),
+        crossK: place(w[5], `${p}/encoder_attn/k_proj`, null, 0, sums[5]),
+        crossV: place(w[6], `${p}/encoder_attn/v_proj`, `${m}.encoder_attn.v_proj.bias`, bias[4], sums[6]),
+        crossOut: place(w[7], `${p}/encoder_attn/out_proj`, `${m}.encoder_attn.out_proj.bias`, bias[5], sums[7]),
         ffnNorm: norm(`${m}.final_layer_norm`),
-        fc1: place(w[8], `${p}/fc1`, `${m}.fc1.bias`, bias[6]),
-        fc2: place(w[9], `${p}/fc2`, `${m}.fc2.bias`, bias[7]),
+        fc1: place(w[8], `${p}/fc1`, `${m}.fc1.bias`, bias[6], sums[8]),
+        fc2: place(w[9], `${p}/fc2`, `${m}.fc2.bias`, bias[7], sums[9]),
         selfKeys: caches[0],
         selfValues: caches[1],
         crossKeys: caches[2],
@@ -238,7 +273,7 @@ export class WasmDecoder {
     const emb = new Int8Array(heap, embedAt, vocabRows * d);
     const src = uint8s(embedTokens);
     for (let i = 0; i < src.length; i++) emb[i] = (src[i] ^ 0x80) << 24 >> 24;
-    this.embed = { w: embedAt, n: vocabRows, k: d, scale: embedScale, zeroPoint: 0, bias: 0 };
+    this.embed = { w: embedAt, n: vocabRows, k: d, scale: embedScale, zeroPoint: this.embedZero, bias: 0, wsum: writeRowSums(heap, embedAt, vocabRows, d, embedSums) };
     this.positions = floats(positions).slice();
     this.finalNorm = norm('model.decoder.layer_norm');
     this.h = new Float32Array(d);
@@ -264,17 +299,22 @@ export class WasmDecoder {
 
   /** x (float32, n) quantized into the kernels' memory; returns its scale. */
   private quantizeIn(x: Float32Array, n = x.length): number {
-    return quantize(x, n, new Int16Array(this.memory.buffer, this.xq, n));
+    if (!this.relaxed) return quantize(x, n, new Int16Array(this.memory.buffer, this.xq, n));
+    const p = quantizeSplit(x, n, new Uint8Array(this.memory.buffer, this.xq, n), new Uint8Array(this.memory.buffer, this.xq + this.xElems, n));
+    this.zx = p.zp;
+    return p.scale;
   }
 
   /** Runs on `pool` from now on (made with this memory as its memory `mem`). */
-  attach(pool: Pool, mem: number): void {
+  attach(pool: Runner, mem: number): void {
     this.exec = new Exec(this.memory, this.scratch, this.scBytes, pool, mem);
   }
 
   /** One row through a linear layer, into `dst` (plain) or a cache (head by head). */
   private linear(layer: Linear, xScale: number, dst: number, dstHead = 0): void {
-    this.exec.qmmCols(this.xq, 1, layer.w, layer.n, layer.k, fround(xScale * layer.scale), layer.bias, dst, 0, dstHead, layer.zeroPoint);
+    const scale = fround(xScale * layer.scale);
+    if (this.relaxed) this.exec.qmmColsR(this.xq, this.xq + this.xElems, 1, layer.w, layer.n, layer.k, scale, layer.bias, dst, 0, dstHead, layer.zeroPoint, this.zx, layer.wsum, 7);
+    else this.exec.qmmCols(this.xq, 1, layer.w, layer.n, layer.k, scale, layer.bias, dst, 0, dstHead, layer.zeroPoint);
   }
 
   private view(at: number, n: number): Float32Array {
@@ -287,10 +327,14 @@ export class WasmDecoder {
     const frames = encoderStates.length / d;
     if (!Number.isInteger(frames) || frames > this.frames || frames < 1) throw new Error(`decoder: encoder output of ${encoderStates.length} floats, expected up to ${this.frames} × ${d}`);
     this.windowFrames = frames;
-    const s = quantize(encoderStates, frames * d, new Int16Array(this.memory.buffer, this.xq, frames * d));
+    const s = this.quantizeIn(encoderStates, frames * d);
+    const head = this.frames * HEAD * 4;
     for (const L of this.layers) {
-      this.exec.qmmRows(this.xq, frames, L.crossK.w, d, d, fround(s * L.crossK.scale), 0, L.crossKeys, HEAD * 4, this.frames * HEAD * 4, L.crossK.zeroPoint);
-      this.exec.qmmRows(this.xq, frames, L.crossV.w, d, d, fround(s * L.crossV.scale), L.crossV.bias, L.crossValues, HEAD * 4, this.frames * HEAD * 4, L.crossV.zeroPoint);
+      for (const [P, dst] of [[L.crossK, L.crossKeys], [L.crossV, L.crossValues]] as const) {
+        const scale = fround(s * P.scale);
+        if (this.relaxed) this.exec.qmmRowsR(this.xq, this.xq + this.xElems, frames, P.w, d, d, scale, P.bias, dst, HEAD * 4, head, P.zeroPoint, this.zx, P.wsum, 7);
+        else this.exec.qmmRows(this.xq, frames, P.w, d, d, scale, P.bias, dst, HEAD * 4, head, P.zeroPoint);
+      }
     }
     this.t = 0;
     let logits: Float32Array | null = null;
@@ -353,17 +397,22 @@ export class WasmDecoder {
     this.t++;
     if (!withLogits) return null;
     layerNorm(h, this.finalNorm, this.eps, a);
+    // the logits: 12 bits (zero point 2047), the embedding's zero point taken away by the kernel
     const xs = new Int16Array(this.memory.buffer, this.xq, d);
     const s = quantizeFine(a, d, xs);
-    this.linear(this.embed, s, this.y);
+    const E = this.embed;
+    const scale = fround(s * E.scale);
+    if (this.relaxed) {
+      const hi = new Uint8Array(this.memory.buffer, this.xq + this.xElems, d);
+      const lo = new Uint8Array(this.memory.buffer, this.xq + this.xElems + d, d);
+      for (let i = 0; i < d; i++) {
+        const q = xs[i] + 2047;
+        hi[i] = q >> 7;
+        lo[i] = q & 127;
+      }
+      this.exec.qmmColsR(this.xq + this.xElems, this.xq + this.xElems + d, 1, E.w, E.n, E.k, scale, 0, this.y, 0, 0, E.zeroPoint, 2047, E.wsum, 7);
+    } else this.exec.qmmCols(this.xq, 1, E.w, E.n, E.k, scale, 0, this.y, 0, 0, E.zeroPoint);
     const logits = this.view(this.y, this.vocab).slice();
-    if (this.embedZero) {
-      // Σ x·(w − zp) = Σ x·w − zp·Σ x: the same for every token
-      let sum = 0;
-      for (let i = 0; i < d; i++) sum += xs[i];
-      const c = fround(-this.embedZero * sum * fround(s * this.embed.scale));
-      for (let i = 0; i < logits.length; i++) logits[i] += c;
-    }
     return logits;
   }
 }

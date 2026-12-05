@@ -72,6 +72,10 @@ const v = {
   extLow: simd(0x87), // i16x8.extend_low_i8x16_s
   extHigh: simd(0x88), // i16x8.extend_high_i8x16_s
   narrow: simd(0x85), // i16x8.narrow_i32x4_s
+  narrowU8: simd(0x66), // i8x16.narrow_i16x8_u
+  i8shrU: simd(0x6d), // i8x16.shr_u
+  i8splat: simd(0x0f),
+  rdot: simd(0x113), // i32x4.relaxed_dot_i8x16_i7x16_add_s (relaxed SIMD)
   dot: simd(0xba), // i32x4.dot_i16x8_s
   i32add: simd(0xae),
   i32shl: simd(0xab),
@@ -412,6 +416,142 @@ const addCode = body(locals([[3, I32]]), [
   ]),
 ]);
 
+// ── Relaxed SIMD: qmmr, quantsplit ────────────────────────────────────────────────────
+
+// Where relaxed SIMD is (Chrome, Edge, Firefox; not Safari), i32x4.relaxed_dot_i8x16_i7x16_add_s
+// sums 16 int8 products in one instruction, but its second operand must be 7-bit (0–127) for
+// the same result everywhere. So activations (uint8, or 12 bits for the logits) are split in
+// two: q = hi · 128 + lo, both 0–127, and summed by two such instructions: the same int32 sums
+// as qmm, in fewer instructions.
+
+// qmmr(xhi, xlo, m, w, n, k, scale, bias, dst, dstRow, dstHead, wzp, zx, wsum, shift): as qmm,
+// with x as two byte rows (hi, lo: q = hi << shift + lo, q's zero point zx) and wsum[j] = Σ_k w[j][k]:
+//   Σ (w − wzp)(q − zx) = Σ w·q − zx·wsum[j] − wzp·Σ q + k·wzp·zx
+const R = { xhi: 0, xlo: 1, m: 2, w: 3, n: 4, k: 5, scale: 6, bias: 7, dst: 8, dstRow: 9, dstHead: 10, wzp: 11, zx: 12, wsum: 13, shift: 14 };
+const RL = { r: 15, xh: 16, xl: 17, j: 18, w0: 19, ph: 20, pl: 21, wp: 22, end: 23, k2: 24, k3: 25, addr: 26, jq: 27, qsum: 28, cst: 29 };
+const RV = { hi: [30, 31, 32, 33], lo: [34, 35, 36, 37], vh: 38, vl: 39, wv: 40, ones: 41 };
+const rRowDot = (q: number, kOffset: number[]) => [
+  ...get(RL.wp), ...kOffset, ...v.load(), ...set(RV.wv),
+  ...get(RV.wv), ...get(RV.vh), ...get(RV.hi[q]), ...v.rdot, ...set(RV.hi[q]),
+  ...get(RV.wv), ...get(RV.vl), ...get(RV.lo[q]), ...v.rdot, ...set(RV.lo[q]),
+];
+const qmmrStore = (q: number) => [
+  ...get(RL.j), ...i32(q), ...op.add, ...set(RL.jq),
+  ...get(R.dst), ...get(RL.r), ...get(R.dstRow), ...op.mul, ...op.add,
+  ...get(R.dstHead), ...op.eqz,
+  ...IF(I32),
+  ...get(RL.jq), ...i32(2), ...op.shl,
+  ...ELSE,
+  ...get(RL.jq), ...i32(6), ...op.shrU, ...get(R.dstHead), ...op.mul, ...get(RL.jq), ...i32(63), ...op.and, ...i32(2), ...op.shl, ...op.add,
+  ...END,
+  ...op.add, ...set(RL.addr),
+  ...get(RL.addr),
+  ...hsumI(RV.hi[q]), ...get(R.shift), ...op.shl, ...hsumI(RV.lo[q]), ...op.add,
+  ...get(R.zx), ...get(R.wsum), ...get(RL.jq), ...i32(2), ...op.shl, ...op.add, ...[0x28, 2, 0], ...op.mul, ...op.sub, // − zx·wsum[jq]
+  ...get(R.wzp), ...get(RL.qsum), ...op.mul, ...op.sub,
+  ...get(RL.cst), ...op.add,
+  ...op.fconvertI32S, ...get(R.scale), ...op.fmul,
+  ...get(R.bias),
+  ...IF(F32),
+  ...get(R.bias), ...get(RL.jq), ...i32(2), ...op.shl, ...op.add, ...f32Load(),
+  ...ELSE,
+  ...f32(0),
+  ...END,
+  ...op.fadd,
+  ...f32Store(),
+];
+const qmmrCode = body(
+  locals([
+    [15, I32], // r, xh, xl, j, w0, ph, pl, wp, end, k2, k3, addr, jq, qsum, cst
+    [12, V128], // hi ×4, lo ×4, vh, vl, wv, ones
+  ]),
+  [
+    ...get(R.k), ...i32(1), ...op.shl, ...set(RL.k2),
+    ...get(R.k), ...i32(3), ...op.mul, ...set(RL.k3),
+    ...get(R.k), ...get(R.wzp), ...op.mul, ...get(R.zx), ...op.mul, ...set(RL.cst),
+    ...i32(1), ...v.i8splat, ...set(RV.ones),
+    ...get(R.xhi), ...set(RL.xh), ...get(R.xlo), ...set(RL.xl),
+    ...i32(0), ...set(RL.r),
+    ...BLOCK, ...LOOP, // rows
+    ...get(RL.r), ...get(R.m), ...op.geU, ...brIf(1),
+    ...get(RL.xh), ...get(R.k), ...op.add, ...set(RL.end),
+    // Σ q = (Σ hi << shift) + Σ lo
+    ...v.zero(), ...set(RV.hi[0]), ...v.zero(), ...set(RV.lo[0]),
+    ...get(RL.xh), ...set(RL.ph), ...get(RL.xl), ...set(RL.pl),
+    ...LOOP,
+    ...get(RV.ones), ...get(RL.ph), ...v.load(), ...get(RV.hi[0]), ...v.rdot, ...set(RV.hi[0]),
+    ...get(RV.ones), ...get(RL.pl), ...v.load(), ...get(RV.lo[0]), ...v.rdot, ...set(RV.lo[0]),
+    ...get(RL.pl), ...i32(16), ...op.add, ...set(RL.pl),
+    ...get(RL.ph), ...i32(16), ...op.add, ...tee(RL.ph),
+    ...get(RL.end), ...op.ltU, ...brIf(0),
+    ...END,
+    ...hsumI(RV.hi[0]), ...get(R.shift), ...op.shl, ...hsumI(RV.lo[0]), ...op.add, ...set(RL.qsum),
+    ...get(R.w), ...set(RL.w0),
+    ...i32(0), ...set(RL.j),
+    ...BLOCK, ...LOOP, // groups of 4 weight rows
+    ...get(RL.j), ...get(R.n), ...op.geU, ...brIf(1),
+    ...[...RV.hi, ...RV.lo].flatMap((a) => [...v.zero(), ...set(a)]),
+    ...get(RL.xh), ...set(RL.ph), ...get(RL.xl), ...set(RL.pl),
+    ...get(RL.w0), ...set(RL.wp),
+    ...LOOP, // 16 of k at a time
+    ...get(RL.ph), ...v.load(), ...set(RV.vh),
+    ...get(RL.pl), ...v.load(), ...set(RV.vl),
+    ...rRowDot(0, []),
+    ...rRowDot(1, [...get(R.k), ...op.add]),
+    ...rRowDot(2, [...get(RL.k2), ...op.add]),
+    ...rRowDot(3, [...get(RL.k3), ...op.add]),
+    ...get(RL.wp), ...i32(16), ...op.add, ...set(RL.wp),
+    ...get(RL.pl), ...i32(16), ...op.add, ...set(RL.pl),
+    ...get(RL.ph), ...i32(16), ...op.add, ...tee(RL.ph),
+    ...get(RL.end), ...op.ltU, ...brIf(0),
+    ...END,
+    ...qmmrStore(0), ...qmmrStore(1), ...qmmrStore(2), ...qmmrStore(3),
+    ...get(RL.w0), ...get(R.k), ...i32(2), ...op.shl, ...op.add, ...set(RL.w0),
+    ...get(RL.j), ...i32(4), ...op.add, ...set(RL.j),
+    ...br(0), ...END, ...END,
+    ...get(RL.xh), ...get(R.k), ...op.add, ...set(RL.xh),
+    ...get(RL.xl), ...get(R.k), ...op.add, ...set(RL.xl),
+    ...get(RL.r), ...i32(1), ...op.add, ...set(RL.r),
+    ...br(0), ...END, ...END,
+  ],
+);
+
+// quantsplit(x, n, scale, zp, hi, lo): q = clamp(round(x[i] / scale) + zp, 0, 255) as two byte
+// arrays, hi = q >> 7 and lo = q & 127; n a multiple of 16.
+const quantsplitCode = body(locals([[4, I32], [8, V128]]), [
+  // params x 0, n 1, scale 2 (f32), zp 3, hi 4, lo 5; locals p 6, end 7, h 8, l 9; s 10, z 11, zero 12, max 13, a 14, b 15, q 16, mask 17
+  ...get(2), ...v.f32splat, ...set(10),
+  ...get(3), ...v.i32splat, ...set(11),
+  ...v.zero(), ...set(12),
+  ...i32(255), ...v.i32splat, ...set(13),
+  ...i32(127), ...v.i8splat, ...set(17),
+  ...get(0), ...set(6), ...get(4), ...set(8), ...get(5), ...set(9),
+  ...get(0), ...get(1), ...i32(2), ...op.shl, ...op.add, ...set(7),
+  ...loopTo(6, 7, 64, [
+    ...[0, 16].flatMap((o) => [...get(6), ...v.load(o), ...get(10), ...v.fdiv, ...v.fnearest, ...v.truncSat, ...get(11), ...v.i32add, ...get(12), ...v.i32max, ...get(13), ...v.i32min]),
+    ...v.narrow, ...set(14),
+    ...[32, 48].flatMap((o) => [...get(6), ...v.load(o), ...get(10), ...v.fdiv, ...v.fnearest, ...v.truncSat, ...get(11), ...v.i32add, ...get(12), ...v.i32max, ...get(13), ...v.i32min]),
+    ...v.narrow, ...set(15),
+    ...get(14), ...get(15), ...v.narrowU8, ...set(16),
+    ...get(8), ...get(16), ...i32(7), ...v.i8shrU, ...v.store(),
+    ...get(9), ...get(16), ...get(17), ...v.and, ...v.store(),
+    ...get(8), ...i32(16), ...op.add, ...set(8),
+    ...get(9), ...i32(16), ...op.add, ...set(9),
+  ]),
+]);
+
+/** Whether this engine has relaxed SIMD (its relaxed int8 dot product). */
+export const RELAXED_SIMD: boolean = (() => {
+  try {
+    const code = body(locals([]), [...v.zero(), ...v.zero(), ...v.zero(), ...v.rdot, 0x1a]); // drop
+    return WebAssembly.validate(
+      Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...section(1, vec([[0x60, 0, 0]])), ...section(3, vec([[0]])), ...section(10, vec([code]))]),
+    );
+  } catch {
+    return false;
+  }
+})();
+
 // ── The module ────────────────────────────────────────────────────────────────────────
 
 const fn = (params: number[]) => [0x60, ...vec(params.map((t) => [t])), 0];
@@ -425,15 +565,21 @@ const FUNCTIONS = [
   { name: 'add', type: fn([I32, I32, I32]), code: addCode },
 ];
 
-function moduleBytes(shared: boolean): Uint8Array {
+const RELAXED_FUNCTIONS = [
+  { name: 'qmmr', type: fn([I32, I32, I32, I32, I32, I32, F32, I32, I32, I32, I32, I32, I32, I32, I32]), code: qmmrCode },
+  { name: 'quantsplit', type: fn([I32, I32, F32, I32, I32, I32]), code: quantsplitCode },
+];
+
+function moduleBytes(shared: boolean, relaxed: boolean): Uint8Array {
+  const fns = relaxed ? [...FUNCTIONS, ...RELAXED_FUNCTIONS] : FUNCTIONS;
   return Uint8Array.from([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...section(1, vec(FUNCTIONS.map((f) => f.type))),
+    ...section(1, vec(fns.map((f) => f.type))),
     // memory import: min 1 page; a shared memory needs a maximum (65536 pages, 4 GB)
     ...section(2, vec([[...str('env'), ...str('memory'), 0x02, ...(shared ? [0x03, 0x01, ...uleb(65536)] : [0x00, 0x01])]])),
-    ...section(3, vec(FUNCTIONS.map((_, i) => [i]))),
-    ...section(7, vec(FUNCTIONS.map((f, i) => [...str(f.name), 0x00, i]))),
-    ...section(10, vec(FUNCTIONS.map((f) => f.code))),
+    ...section(3, vec(fns.map((_, i) => [i]))),
+    ...section(7, vec(fns.map((f, i) => [...str(f.name), 0x00, i]))),
+    ...section(10, vec(fns.map((f) => f.code))),
   ]);
 }
 
@@ -445,15 +591,19 @@ export interface Kernels {
   layernorm(x: number, rows: number, d: number, gamma: number, beta: number, eps: number, out: number): void;
   gelu(x: number, n: number): void;
   add(dst: number, src: number, n: number): void;
+  /** With relaxed SIMD only. */
+  qmmr?(xhi: number, xlo: number, m: number, w: number, n: number, k: number, scale: number, bias: number, dst: number, dstRow: number, dstHead: number, wzp: number, zx: number, wsum: number, shift: number): void;
+  quantsplit?(x: number, n: number, scale: number, zp: number, hi: number, lo: number): void;
 }
 
-const compiled = new Map<boolean, WebAssembly.Module>();
+const compiled = new Map<string, WebAssembly.Module>();
 
-/** The kernels, working in `memory` (which may be shared, for workers). */
-export function kernels(memory: WebAssembly.Memory): Kernels {
+/** The kernels, working in `memory` (which may be shared, for workers); qmmr and quantsplit where relaxed SIMD is. */
+export function kernels(memory: WebAssembly.Memory, relaxed = RELAXED_SIMD): Kernels {
   const shared = typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer;
-  let m = compiled.get(shared);
-  if (!m) compiled.set(shared, (m = new WebAssembly.Module(moduleBytes(shared) as Uint8Array<ArrayBuffer>)));
+  const key = `${shared}-${relaxed}`;
+  let m = compiled.get(key);
+  if (!m) compiled.set(key, (m = new WebAssembly.Module(moduleBytes(shared, relaxed) as Uint8Array<ArrayBuffer>)));
   return new WebAssembly.Instance(m, { env: { memory } }).exports as unknown as Kernels;
 }
 

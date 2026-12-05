@@ -6,6 +6,7 @@ Vietnamese speech recognition in the browser, with [PhoWhisper](https://huggingf
 - **No dependencies.** It runs on WebAssembly SIMD kernels of its own, assembled in TypeScript, without ONNX Runtime. It reads the weights straight from the int8 ONNX files on Hugging Face and holds each weight once.
 - **Any modern browser.** WebAssembly SIMD is in Chrome and Edge 91+, Firefox 89+ and Safari 16.4+.
 - **Multithreaded where allowed.** It uses several threads when the page is cross-origin isolated, and one otherwise.
+- **Faster where relaxed SIMD is there** (Chrome, Edge, Firefox). Its int8 dot product does the same work in fewer instructions, with exactly the same results.
 
 **Status: work in progress.** The engine works, but the API may change and there is no npm package yet.
 
@@ -71,6 +72,16 @@ FLEURS's Vietnamese test set (`npm run eval-data`), greedy decoding, the engine 
 | small | audio + 1 s | 0.74 | **0.102** | 8.6 | 13.7 |
 
   On 20 recordings, padding with 0, 1, 2 and 5 s gave base a WER of 13.7, 12.5, 12.7 and 13.2% (30 s: 13.1%). The 60 recordings are harder than the first 20.
+- **Relaxed SIMD.** On the M4 in Chrome (60 recordings, windows of the audio's length), relaxed SIMD makes the encoder 1.5–2.5× faster. Its transcripts are identical to the plain kernels', on every recording. Safari has no relaxed SIMD and runs the plain kernels.
+
+| Model | Kernels | Threads | Encoder s | ms/token | RTF |
+|---|---|---|---|---|---|
+| base | plain | 4 | 0.19 | 2.2 | 0.032 |
+| base | relaxed | 1 | 0.31 | 1.5 | 0.040 |
+| base | relaxed | 4 | 0.12 | 1.9 | **0.024** |
+| small | plain | 4 | 0.77 | 5.4 | 0.105 |
+| small | relaxed | 1 | 1.15 | 4.5 | 0.136 |
+| small | relaxed | 4 | 0.46 | 5.0 | **0.073** |
 - PhoWhisper writes in lowercase, without punctuation, and spells numbers out. The references use digits, so its scores count every number as errors.
 
 ### How it compares with ONNX Runtime Web
@@ -108,7 +119,7 @@ Tests: `npm test`. The engine's tests against ONNX Runtime also need `WHISPER_MO
 
 - **`src/mel.ts`**: the log-mel spectrogram, as OpenAI and Hugging Face compute it. Its mel filters match OpenAI's to 2e-9.
 - **`src/kernels.ts`**: the WebAssembly SIMD module, assembled in TypeScript.
-  - Int8 matrix products with exact int32 sums (`i32x4.dot_i16x8_s`).
+  - Int8 matrix products with exact int32 sums: `i32x4.dot_i16x8_s`, or, where relaxed SIMD is, `i32x4.relaxed_dot_i8x16_i7x16_add_s`. Its second operand must be 7-bit for the same result everywhere, so each uint8 activation is split in two (q = hi·128 + lo).
   - Attention with a SIMD exp.
   - DynamicQuantizeLinear, LayerNorm, GELU (erf).
 - **`src/wasm-encoder.ts`, `src/wasm-decoder.ts`**: Whisper's encoder and decoder. Their weights are found in the ONNX graphs by node name (`src/onnx.ts`, `src/weights.ts`). Every layer quantizes its input as the ONNX graph does. The two convolutions are computed as matrix products.
@@ -129,7 +140,6 @@ These led to the engine above.
 ## Next
 
 - **Less memory for small.** Its cross-attention cache could be int8 or fp16 (110 MB today).
-- **Relaxed SIMD where browsers have it** (Chrome, including on Android): its int8 dot product does 4× the work per instruction. Safari would keep today's kernels.
 - **Long audio.** Today windows are cut every 30 seconds; cut them at pauses instead, and add timestamps.
 - **A build for bundlers**, and the npm package.
 

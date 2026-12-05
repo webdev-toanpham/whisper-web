@@ -11,13 +11,13 @@ declare const self: DedicatedWorkerGlobalScope;
 
 /** Page → worker. */
 export type WorkerRequest =
-  | { type: 'load'; model: ModelFiles; threads: number; cache: string | false }
+  | { type: 'load'; model: ModelFiles; threads: number; cache: string | false; relaxed?: boolean }
   | { type: 'transcribe'; id: number; audio: Float32Array; options: TranscribeOptions };
 
 /** Worker → page. */
 export type WorkerResponse =
   | { type: 'progress'; loaded: number; total: number }
-  | { type: 'ready'; threads: number; bytes: number }
+  | { type: 'ready'; threads: number; bytes: number; relaxed: boolean }
   | { type: 'load-error'; message: string }
   | ({ type: 'result'; id: number } & Transcript)
   | { type: 'error'; id: number; message: string };
@@ -28,7 +28,7 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 let engine: Engine | null = null;
 let queue: Promise<void> = Promise.resolve();
 
-async function load(model: ModelFiles, threads: number, cache: string | false): Promise<void> {
+async function load(model: ModelFiles, threads: number, cache: string | false, relaxed?: boolean): Promise<void> {
   const files = [model.encoder, model.decoder, model.vocab, model.addedTokens, model.generationConfig];
   const total = files.reduce((n, f) => n + f.size, 0);
   const got = files.map(() => 0);
@@ -48,14 +48,15 @@ async function load(model: ModelFiles, threads: number, cache: string | false): 
     { encoder, decoder, vocab: json(vocab), addedTokens: json(added), generationConfig: json(generation) },
     threads,
     () => new Worker(new URL('./helper.ts', import.meta.url), { type: 'module' }),
+    relaxed,
   );
-  post({ type: 'ready', threads: engine.threads, bytes: engine.bytes });
+  post({ type: 'ready', threads: engine.threads, bytes: engine.bytes, relaxed: engine.relaxed });
 }
 
 self.onmessage = (e: MessageEvent<WorkerRequest>) => {
   const msg = e.data;
   if (msg.type === 'load') {
-    load(msg.model, msg.threads, msg.cache).catch((err) => post({ type: 'load-error', message: message(err) }));
+    load(msg.model, msg.threads, msg.cache, msg.relaxed).catch((err) => post({ type: 'load-error', message: message(err) }));
     return;
   }
   const { id, audio, options } = msg;

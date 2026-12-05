@@ -3,8 +3,9 @@
 // accurate.
 //
 //   ?plan=computer|phone   queue a plan and run it      ?clear   forget the results first
-//   ?run=phowhisper-base/2/10/1   queue one run: model/threads/clips/window, where window is
-//        seconds of silence after the audio (default 1) or "full" (30 s) (repeat ?run= for more)
+//   ?run=phowhisper-base/2/10/1[/plain]   queue one run: model/threads/clips/window[/plain],
+//        where window is seconds of silence after the audio (default 1) or "full" (30 s), and
+//        "plain" keeps the plain kernels where relaxed SIMD is (repeat ?run= for more)
 
 import { Whisper, type ModelName } from '../src/index';
 import { errors, sum, type Errors } from '../src/score';
@@ -16,11 +17,14 @@ interface Config {
   clips: number;
   /** 'full' (30 s), or the audio's length plus this many seconds. */
   window?: 'full' | number;
+  /** false: the plain kernels even where relaxed SIMD is. */
+  relaxed?: boolean;
 }
 
 interface Result extends Config {
-  /** Threads it got (1 if the page is not cross-origin isolated). */
+  /** Threads it got (1 if the page is not cross-origin isolated), and whether relaxed SIMD. */
   ran?: number;
+  simd?: string;
   mb?: number;
   loadMs?: number;
   encMs?: number;
@@ -49,6 +53,7 @@ async function runOne(c: Config): Promise<Result> {
   const whisper = await Whisper.load({
     model: c.model,
     threads: c.threads,
+    relaxedSimd: c.relaxed,
     onProgress: (loaded, total) => {
       if (loaded - shown > 32e6 || loaded === total) {
         bench.log(`  ${(loaded / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
@@ -57,7 +62,7 @@ async function runOne(c: Config): Promise<Result> {
     },
   });
   const loadMs = Math.round(performance.now() - t0);
-  bench.log(`  ready: ${whisper.threads} threads, ${Math.round(whisper.bytes / 1e6)} MB, ${loadMs} ms`);
+  bench.log(`  ready: ${whisper.threads} threads, ${whisper.relaxedSimd ? 'relaxed' : 'plain'} SIMD, ${Math.round(whisper.bytes / 1e6)} MB, ${loadMs} ms`);
   const enc: number[] = [];
   const prompt: number[] = [];
   const token: number[] = [];
@@ -88,6 +93,7 @@ async function runOne(c: Config): Promise<Result> {
   return {
     ...c,
     ran: whisper.threads,
+    simd: whisper.relaxedSimd ? 'relaxed' : 'plain',
     mb: Math.round(whisper.bytes / 1e6),
     loadMs,
     encMs: Math.round(median(enc)),
@@ -104,13 +110,13 @@ const bench = new Bench<Config, Result>({
   key: 'whisper-web-engine',
   plans: PLANS,
   parseRun: (s) => {
-    const [model, threads = '2', clips = '10', window = '1'] = s.split('/');
-    return cfg(model as ModelName, Number(threads), Number(clips), window === 'full' ? 'full' : Number(window));
+    const [model, threads = '2', clips = '10', window = '1', simd = ''] = s.split('/');
+    return { ...cfg(model as ModelName, Number(threads), Number(clips), window === 'full' ? 'full' : Number(window)), ...(simd === 'plain' ? { relaxed: false } : {}) };
   },
   run: runOne,
   row: (r: Result | Failed<Config>) => {
     const ok = r as Result;
-    return [`${r.model} ${r.window === 'full' ? '30 s' : `+${r.window ?? 1} s`}`, ok.ran !== undefined && ok.ran !== r.threads ? `${ok.ran} of ${r.threads}` : r.threads, ok.mb ?? '–', secs(ok.loadMs), secs(ok.encMs), ok.promptMs ?? '–', ok.tokenMs ?? '–', ok.rtf ?? '–', ok.cer ?? '–', ok.wer ?? '–', 'error' in r ? r.error : `${r.clips} clips`];
+    return [`${r.model} ${r.window === 'full' ? '30 s' : `+${r.window ?? 1} s`}${ok.simd ? ` ${ok.simd}` : ''}`, ok.ran !== undefined && ok.ran !== r.threads ? `${ok.ran} of ${r.threads}` : r.threads, ok.mb ?? '–', secs(ok.loadMs), secs(ok.encMs), ok.promptMs ?? '–', ok.tokenMs ?? '–', ok.rtf ?? '–', ok.cer ?? '–', ok.wer ?? '–', 'error' in r ? r.error : `${r.clips} clips`];
   },
 });
 

@@ -10,13 +10,13 @@
 
 import { kernels, type Kernels } from './kernels';
 
-export const OP = { qmmRows: 1, qmmCols: 2, attendRows: 3, attendHeads: 4, gelu: 5, add: 6, quant: 7, minmax: 8, layernorm: 9, stop: 99 } as const;
+export const OP = { qmmRows: 1, qmmCols: 2, attendRows: 3, attendHeads: 4, gelu: 5, add: 6, quant: 7, minmax: 8, layernorm: 9, qmmRowsR: 10, qmmColsR: 11, quantSplit: 12, stop: 99 } as const;
 
 // Control block (Int32Array): sequence, done count, op, memory, total, align, then the arguments.
 const C = { seq: 0, done: 1, op: 2, mem: 3, total: 4, align: 5, args: 6 };
 const ARGS = 16;
 /** Which arguments are floats, by op. */
-const FLOAT_ARGS: Record<number, number[]> = { [OP.qmmRows]: [5], [OP.qmmCols]: [5], [OP.quant]: [2], [OP.layernorm]: [5] };
+const FLOAT_ARGS: Record<number, number[]> = { [OP.qmmRows]: [5], [OP.qmmCols]: [5], [OP.quant]: [2], [OP.layernorm]: [5], [OP.qmmRowsR]: [6], [OP.qmmColsR]: [6], [OP.quantSplit]: [2] };
 
 /** The part [from, to) of [0, total) that thread `i` of `n` takes, cut at multiples of `align`. */
 export function slice(total: number, n: number, i: number, align: number): [number, number] {
@@ -68,6 +68,21 @@ export function runSlice(k: Kernels, op: number, a: ArrayLike<number>, from: num
       // x, rows, d, gamma, beta, eps, out — rows [from, to)
       k.layernorm(a[0] + from * a[2] * 4, to - from, a[2], a[3], a[4], a[5], a[6] + from * a[2] * 4);
       return;
+    case OP.qmmRowsR: {
+      // xhi, xlo, m, w, n, k, scale, bias, dst, dstRow, dstHead, wzp, zx, wsum, shift — rows [from, to)
+      k.qmmr!(a[0] + from * a[5], a[1] + from * a[5], to - from, a[3], a[4], a[5], a[6], a[7], a[8] + from * a[9], a[9], a[10], a[11], a[12], a[13], a[14]);
+      return;
+    }
+    case OP.qmmColsR: {
+      // the same arguments — output columns [from, to)
+      const dst = a[10] ? a[8] + (from >> 6) * a[10] + (from & 63) * 4 : a[8] + from * 4;
+      k.qmmr!(a[0], a[1], a[2], a[3] + from * a[5], to - from, a[5], a[6], a[7] ? a[7] + from * 4 : 0, dst, a[9], a[10], a[11], a[12], a[13] + from * 4, a[14]);
+      return;
+    }
+    case OP.quantSplit:
+      // x, n, scale, zp, hi, lo
+      k.quantsplit!(a[0] + from * 4, to - from, a[2], a[3], a[4] + from, a[5] + from);
+      return;
   }
 }
 
@@ -79,7 +94,31 @@ export interface HelperInit {
   threads: number;
 }
 
-export class Pool {
+/** What runs a step on several threads: a Pool, or SerialPool (tests). */
+export interface Runner {
+  readonly threads: number;
+  run(mem: number, op: number, total: number, align: number, args: number[]): void;
+}
+
+/** Each thread's slice of every step, one after another on this thread: for tests of the slicing. */
+export class SerialPool implements Runner {
+  readonly threads: number;
+  private readonly ks: Kernels[];
+
+  constructor(threads: number, memories: WebAssembly.Memory[]) {
+    this.threads = threads;
+    this.ks = memories.map((m) => kernels(m));
+  }
+
+  run(mem: number, op: number, total: number, align: number, args: number[]): void {
+    for (let i = this.threads - 1; i >= 0; i--) {
+      const [from, to] = slice(total, this.threads, i, align);
+      runSlice(this.ks[mem], op, args, from, to, i);
+    }
+  }
+}
+
+export class Pool implements Runner {
   readonly threads: number;
   private readonly control: Int32Array;
   private readonly floats: Float32Array;
@@ -113,7 +152,7 @@ export class Pool {
           }),
       ),
     );
-    return new Pool(threads, control, workers, memories.map(kernels));
+    return new Pool(threads, control, workers, memories.map((m) => kernels(m)));
   }
 
   /** Runs a step on every thread, this one included, and returns when all are done. */
@@ -149,11 +188,12 @@ export class Pool {
 export function helperLoop(init: HelperInit): void {
   const c = new Int32Array(init.control);
   const f = new Float32Array(init.control);
-  const ks = init.memories.map(kernels);
+  const ks = init.memories.map((m) => kernels(m));
   const args = new Array<number>(ARGS);
   let seen = 0;
   for (;;) {
-    Atomics.wait(c, C.seq, seen);
+    // Only a new sequence number is a new step (a wait can also return without one)
+    while (Atomics.load(c, C.seq) === seen) Atomics.wait(c, C.seq, seen);
     seen = Atomics.load(c, C.seq);
     const op = c[C.op];
     if (op === OP.stop) return;
@@ -172,19 +212,22 @@ export function helperLoop(init: HelperInit): void {
  */
 export class Exec {
   readonly threads: number;
+  /** Whether qmmr and quantSplit are there (relaxed SIMD). */
+  readonly relaxed: boolean;
   private readonly k: Kernels;
-  private readonly pool: Pool | null;
+  private readonly pool: Runner | null;
   private readonly mem: number;
   private readonly memory: WebAssembly.Memory;
   private readonly scratch: number;
   private readonly scBytes: number;
 
-  constructor(memory: WebAssembly.Memory, scratch: number, scBytes: number, pool: Pool | null = null, mem = 0) {
+  constructor(memory: WebAssembly.Memory, scratch: number, scBytes: number, pool: Runner | null = null, mem = 0) {
     this.memory = memory;
     this.k = kernels(memory);
     this.pool = pool;
     this.mem = mem;
     this.threads = pool?.threads ?? 1;
+    this.relaxed = !!this.k.qmmr;
     this.scratch = scratch;
     this.scBytes = scBytes;
   }
@@ -251,5 +294,20 @@ export class Exec {
 
   layernorm(x: number, rows: number, d: number, gamma: number, beta: number, eps: number, out: number): void {
     this.run(OP.layernorm, rows, 1, [x, rows, d, gamma, beta, eps, out]);
+  }
+
+  /** qmmr over many rows (relaxed SIMD). */
+  qmmRowsR(xhi: number, xlo: number, m: number, w: number, n: number, k: number, scale: number, bias: number, dst: number, dstRow: number, dstHead: number, wzp: number, zx: number, wsum: number, shift: number): void {
+    this.run(OP.qmmRowsR, m, 1, [xhi, xlo, m, w, n, k, scale, bias, dst, dstRow, dstHead, wzp, zx, wsum, shift]);
+  }
+
+  /** qmmr over few rows, split by output columns (relaxed SIMD). */
+  qmmColsR(xhi: number, xlo: number, m: number, w: number, n: number, k: number, scale: number, bias: number, dst: number, dstRow: number, dstHead: number, wzp: number, zx: number, wsum: number, shift: number): void {
+    this.run(OP.qmmColsR, n, dstHead ? 64 : 4, [xhi, xlo, m, w, n, k, scale, bias, dst, dstRow, dstHead, wzp, zx, wsum, shift]);
+  }
+
+  /** x quantized to uint8, as hi = q >> 7 and lo = q & 127 (relaxed SIMD). */
+  quantSplit(x: number, n: number, scale: number, zp: number, hi: number, lo: number): void {
+    this.run(OP.quantSplit, n, 16, [x, n, scale, zp, hi, lo]);
   }
 }

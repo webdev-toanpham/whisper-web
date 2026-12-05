@@ -10,10 +10,10 @@
 //
 // Its memory: the weights once, as int8, and the activations of one window.
 
-import { quantParams } from './kernels';
+import { RELAXED_SIMD, quantParams } from './kernels';
 import { readModel } from './onnx';
-import { Exec, type Pool } from './pool';
-import { GraphWeights, placeWeights, type Linear } from './weights';
+import { Exec, type Runner } from './pool';
+import { GraphWeights, placeWeights, writeRowSums, type Linear } from './weights';
 
 const HEAD = 64;
 
@@ -39,6 +39,8 @@ const pad16 = (n: number) => Math.ceil(n / 16) * 16;
 export interface EngineOptions {
   /** Threads it will run on (a Pool's): its memory is then shared, with room for each thread. */
   threads?: number;
+  /** Relaxed SIMD's int8 dot product, where there is one (default): the same results, faster. */
+  relaxed?: boolean;
 }
 
 /** A memory for an engine: shared (with a maximum, as threads need) or not. */
@@ -52,6 +54,11 @@ export class WasmEncoder {
   private exec: Exec;
   private readonly scratch: number;
   private readonly scBytes: number;
+  /** Whether it runs relaxed SIMD's kernels. */
+  readonly relaxed: boolean;
+  /** Activations' room: int16 (qmm), or two byte arrays of xElems (qmmr), and their zero point. */
+  private readonly xElems: number;
+  private zx = 0;
   readonly d: number;
   readonly mels: number;
   /** Input frames (3000) and output positions (1500). */
@@ -103,12 +110,14 @@ export class WasmEncoder {
     };
     const conv1At = alloc(d * k1);
     const conv2At = alloc(d * d * 3);
+    const wsumAt = alloc((2 * d + layers * (5 * d + ffn)) * 4);
     const biasAt = alloc((2 * d + layers * (5 * d + ffn)) * 4);
     const normAt = alloc((layers * 4 + 2) * d * 4);
     const plan = Array.from({ length: layers }, () => [d * d, d * d, d * d, d * d, ffn * d, d * ffn].map(alloc));
     this.pos = alloc(T * d * 4);
     this.melq = alloc(mels * frames * 2);
-    this.x = alloc(Math.max(frames * k1, T * d * 3, T * ffn) * 2);
+    this.xElems = Math.max(frames * k1, T * d * 3, T * ffn);
+    this.x = alloc(this.xElems * 2);
     this.h = alloc(T * d * 4);
     this.a = alloc(T * d * 4);
     this.q = alloc(T * d * 4);
@@ -123,8 +132,15 @@ export class WasmEncoder {
     this.scBytes = scratch.scBytes;
     this.memory = engineMemory(size, threads > 1);
     this.exec = new Exec(this.memory, this.scratch, this.scBytes);
+    this.relaxed = (options.relaxed ?? RELAXED_SIMD) && this.exec.relaxed;
     const heap = this.memory.buffer;
 
+    let wsum = wsumAt;
+    const takeSums = (w: number, n: number, k: number) => {
+      const at = writeRowSums(heap, w, n, k, wsum);
+      wsum += n * 4;
+      return at;
+    };
     let bias = biasAt;
     const takeBias = (name: string, n: number, scale = 1) => {
       const at = bias;
@@ -147,14 +163,14 @@ export class WasmEncoder {
       const { weights, zeroPoint, scale } = g.quantized(prefix);
       const [k, n] = weights.dims;
       const placed = placeWeights(heap, at, weights, zeroPoint, n, k, k, (j, i) => i * n + j);
-      return { w: at, n, k, scale: scale * times, zeroPoint: placed.zeroPoint, bias: biasName ? takeBias(biasName, n, times) : 0 };
+      return { w: at, n, k, scale: scale * times, zeroPoint: placed.zeroPoint, bias: biasName ? takeBias(biasName, n, times) : 0, wsum: takeSums(at, n, k) };
     };
     // A convolution's weights: [out][in][3], as out rows of in·3 (padded to 16)
     const conv = (at: number, prefix: string, biasName: string, kPadded: number): Linear => {
       const { weights, zeroPoint, scale } = g.quantized(prefix);
       const [n, cin, kw] = weights.dims;
       const placed = placeWeights(heap, at, weights, zeroPoint, n, cin * kw, kPadded, (j, i) => j * cin * kw + i);
-      return { w: at, n, k: kPadded, scale, zeroPoint: placed.zeroPoint, bias: takeBias(biasName, n) };
+      return { w: at, n, k: kPadded, scale, zeroPoint: placed.zeroPoint, bias: takeBias(biasName, n), wsum: takeSums(at, n, kPadded) };
     };
     this.conv1 = conv(conv1At, '/conv1/Conv', 'conv1.bias', k1);
     this.conv2 = conv(conv2At, '/conv2/Conv', 'conv2.bias', d * 3);
@@ -184,21 +200,51 @@ export class WasmEncoder {
   }
 
   /** Runs on `pool` from now on (made with this memory as its memory `mem`). */
-  attach(pool: Pool, mem: number): void {
+  attach(pool: Runner, mem: number): void {
     this.exec = new Exec(this.memory, this.scratch, this.scBytes, pool, mem);
   }
 
-  /** x[0, n) quantized as DynamicQuantizeLinear does, into this.x (minus the zero point); returns the scale. */
-  private quantize(x: number, n: number, out = this.x): number {
+  /** x[0, n) quantized as DynamicQuantizeLinear does, into `out` as int16 (minus the zero point). */
+  private quantize16(x: number, n: number, out: number): { scale: number; zp: number } {
+    const [lo, hi] = this.exec.minmax(x, n);
+    const p = quantParams(lo, hi);
+    if (p.scale === 0) new Int16Array(this.memory.buffer, out, n).fill(0);
+    else this.exec.quant(x, n, p.scale, p.zp, out);
+    return p;
+  }
+
+  /** x[0, n) quantized into this.x for the next matmul (int16, or split in two bytes); returns the scale. */
+  private quantize(x: number, n: number): number {
+    if (!this.relaxed) return this.quantize16(x, n, this.x).scale;
     const [lo, hi] = this.exec.minmax(x, n);
     const { scale, zp } = quantParams(lo, hi);
-    if (scale === 0) new Int16Array(this.memory.buffer, out, n).fill(0);
-    else this.exec.quant(x, n, scale, zp, out);
+    this.zx = zp;
+    if (scale === 0) new Uint8Array(this.memory.buffer, this.x, this.xElems * 2).fill(0);
+    else this.exec.quantSplit(x, n, scale, zp, this.x, this.x + this.xElems);
     return scale;
   }
 
-  private matmul(L: Linear, rows: number, xScale: number, dst: number, dstRow: number, dstHead = 0, x = this.x): void {
-    this.exec.qmmRows(x, rows, L.w, L.n, L.k, fround(xScale * L.scale), L.bias, dst, dstRow, dstHead, L.zeroPoint);
+  private matmul(L: Linear, rows: number, xScale: number, dst: number, dstRow: number, dstHead = 0): void {
+    const scale = fround(xScale * L.scale);
+    if (this.relaxed) this.exec.qmmRowsR(this.x, this.x + this.xElems, rows, L.w, L.n, L.k, scale, L.bias, dst, dstRow, dstHead, L.zeroPoint, this.zx, L.wsum, 7);
+    else this.exec.qmmRows(this.x, rows, L.w, L.n, L.k, scale, L.bias, dst, dstRow, dstHead, L.zeroPoint);
+  }
+
+  /** Writes row r's column c of a convolution's input: q − zp as int16, or q split in two bytes (qmmr). */
+  private im2colWriter(rows: number, k: number, zp: number): (index: number, xs: number) => void {
+    const heap = this.memory.buffer;
+    if (!this.relaxed) {
+      const x = new Int16Array(heap, this.x, rows * k);
+      return (i, xs) => (x[i] = xs);
+    }
+    const hi = new Uint8Array(heap, this.x, rows * k);
+    const lo = new Uint8Array(heap, this.x + this.xElems, rows * k);
+    this.zx = zp;
+    return (i, xs) => {
+      const q = xs + zp;
+      hi[i] = q >> 7;
+      lo[i] = q & 127;
+    };
   }
 
   /**
@@ -214,34 +260,35 @@ export class WasmEncoder {
     const heap = this.memory.buffer;
     const k = this.exec;
 
-    // conv1: [mels][frames] → [frames][d]
+    // conv1: [mels][frames] → [frames][d]; padding is 0 (q = zp)
     new Float32Array(heap, this.f, mel.length).set(mel);
-    let s = this.quantize(this.f, mels * frames, this.melq);
+    let p = this.quantize16(this.f, mels * frames, this.melq);
     const melq = new Int16Array(heap, this.melq, mels * frames);
     const k1 = this.conv1.k;
-    const x1 = new Int16Array(heap, this.x, frames * k1);
-    x1.fill(0);
+    let put = this.im2colWriter(frames, k1, p.zp);
+    for (let i = 0; i < frames * k1; i++) put(i, 0);
     for (let c = 0; c < mels; c++)
       for (let kk = 0; kk < 3; kk++) {
         const col = c * 3 + kk;
-        for (let t = 0, src = c * frames + kk - 1; t < frames; t++, src++) if (src >= c * frames && src < (c + 1) * frames) x1[t * k1 + col] = melq[src];
+        for (let t = 0, src = c * frames + kk - 1; t < frames; t++, src++) if (src >= c * frames && src < (c + 1) * frames) put(t * k1 + col, melq[src]);
       }
-    this.matmul(this.conv1, frames, s, this.f, d * 4, 0);
+    this.matmul(this.conv1, frames, p.scale, this.f, d * 4, 0);
     k.gelu(this.f, frames * d);
 
     // conv2 (stride 2): [frames][d] → [T][d]
-    s = this.quantize(this.f, frames * d, this.att);
+    p = this.quantize16(this.f, frames * d, this.att);
     const q1 = new Int16Array(heap, this.att, frames * d);
     const k2 = d * 3;
-    const x2 = new Int16Array(heap, this.x, T * k2);
+    put = this.im2colWriter(T, k2, p.zp);
     for (let t = 0; t < T; t++)
       for (let kk = 0; kk < 3; kk++) {
         const ti = 2 * t + kk - 1;
         const row = t * k2;
-        if (ti < 0 || ti >= frames) for (let c = 0; c < d; c++) x2[row + c * 3 + kk] = 0;
-        else for (let c = 0, src = ti * d; c < d; c++) x2[row + c * 3 + kk] = q1[src + c];
+        if (ti < 0 || ti >= frames) for (let c = 0; c < d; c++) put(row + c * 3 + kk, 0);
+        else for (let c = 0, src = ti * d; c < d; c++) put(row + c * 3 + kk, q1[src + c]);
       }
-    this.matmul(this.conv2, T, s, this.h, d * 4, 0);
+    this.matmul(this.conv2, T, p.scale, this.h, d * 4, 0);
+    let s: number;
     k.gelu(this.h, T * d);
     k.add(this.h, this.pos, T * d);
 

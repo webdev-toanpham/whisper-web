@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { kernels, quantParams, roundEven } from '../src/kernels';
+import { RELAXED_SIMD, kernels, quantParams, roundEven } from '../src/kernels';
 
 const memory = new WebAssembly.Memory({ initial: 64 });
 const k = kernels(memory);
@@ -154,5 +154,40 @@ describe('layernorm, gelu, add', () => {
     const before = Array.from(x);
     k.add(0, 256, n);
     for (let i = 0; i < n; i++) expect(x[i]).toBe(Math.fround(before[i] + 1.5));
+  });
+});
+
+describe.skipIf(!RELAXED_SIMD)('relaxed SIMD', () => {
+  it('qmmr gives qmm\'s results exactly, with both zero points', () => {
+    const M = 3;
+    const N = 8;
+    const K = 64;
+    const zx = 117;
+    const wzp = -5;
+    const [XS, XH, XL, W, S, D1, D2] = [0, 1024, 2048, 3072, 4096, 8192, 12288];
+    const q = Array.from({ length: M * K }, () => Math.floor(Math.random() * 256));
+    const xs = new Int16Array(heap(), XS, M * K);
+    const hi = new Uint8Array(heap(), XH, M * K);
+    const lo = new Uint8Array(heap(), XL, M * K);
+    for (let i = 0; i < M * K; i++) (xs[i] = q[i] - zx), (hi[i] = q[i] >> 7), (lo[i] = q[i] & 127);
+    const w = fill(new Int8Array(heap(), W, N * K), () => Math.floor(Math.random() * 255) - 127);
+    const wsum = new Int32Array(heap(), S, N);
+    for (let j = 0; j < N; j++) wsum[j] = w.subarray(j * K, (j + 1) * K).reduce((a, b) => a + b, 0);
+    k.qmm(XS, M, W, N, K, 0.5, 0, D1, N * 4, 0, wzp);
+    k.qmmr!(XH, XL, M, W, N, K, 0.5, 0, D2, N * 4, 0, wzp, zx, S, 7);
+    expect(Array.from(new Float32Array(heap(), D2, M * N))).toEqual(Array.from(new Float32Array(heap(), D1, M * N)));
+  });
+
+  it('quantsplit gives quant\'s values, split in two', () => {
+    const n = 32;
+    const f = new Float32Array(heap(), 0, n);
+    for (let i = 0; i < n; i++) f[i] = Math.sin(i * 0.9) * 2;
+    const { scale, zp } = quantParams(-2, 2);
+    k.quant(0, n, scale, zp, 512);
+    k.quantsplit!(0, n, scale, zp, 1024, 2048);
+    const q16 = new Int16Array(heap(), 512, n);
+    const hi = new Uint8Array(heap(), 1024, n);
+    const lo = new Uint8Array(heap(), 2048, n);
+    for (let i = 0; i < n; i++) expect(hi[i] * 128 + lo[i] - zp).toBe(q16[i]);
   });
 });

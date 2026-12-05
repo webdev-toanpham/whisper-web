@@ -20,6 +20,8 @@ export interface LoadOptions {
   cache?: string | false;
   /** Download progress, in bytes. */
   onProgress?: (loaded: number, total: number) => void;
+  /** Relaxed SIMD's kernels where the browser has them (default): the same results, about twice as fast. */
+  relaxedSimd?: boolean;
 }
 
 /** Threads Whisper uses by default here. */
@@ -29,17 +31,19 @@ export function defaultThreads(): number {
 }
 
 export class Whisper {
-  /** Threads it runs on, and bytes its engine holds. */
+  /** Threads it runs on, bytes its engine holds, and whether it runs relaxed SIMD's kernels. */
   readonly threads: number;
   readonly bytes: number;
+  readonly relaxedSimd: boolean;
   private readonly worker: Worker;
   private next = 1;
   private readonly waiting = new Map<number, { resolve: (t: Transcript) => void; reject: (e: Error) => void }>();
 
-  private constructor(worker: Worker, threads: number, bytes: number) {
+  private constructor(worker: Worker, threads: number, bytes: number, relaxedSimd: boolean) {
     this.worker = worker;
     this.threads = threads;
     this.bytes = bytes;
+    this.relaxedSimd = relaxedSimd;
     worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
       const msg = e.data;
       if (msg.type !== 'result' && msg.type !== 'error') return;
@@ -59,7 +63,7 @@ export class Whisper {
       worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
         const msg = e.data;
         if (msg.type === 'progress') options.onProgress?.(msg.loaded, msg.total);
-        else if (msg.type === 'ready') resolve(new Whisper(worker, msg.threads, msg.bytes));
+        else if (msg.type === 'ready') resolve(new Whisper(worker, msg.threads, msg.bytes, msg.relaxed));
         else if (msg.type === 'load-error') {
           worker.terminate();
           reject(new Error(msg.message));
@@ -69,7 +73,7 @@ export class Whisper {
         worker.terminate();
         reject(new Error(e.message || 'whisper-web: the worker failed'));
       };
-      const msg: WorkerRequest = { type: 'load', model, threads: options.threads ?? defaultThreads(), cache: options.cache ?? 'whisper-web' };
+      const msg: WorkerRequest = { type: 'load', model, threads: options.threads ?? defaultThreads(), cache: options.cache ?? 'whisper-web', relaxed: options.relaxedSimd };
       worker.postMessage(msg);
     });
   }

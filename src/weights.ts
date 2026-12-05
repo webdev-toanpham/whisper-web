@@ -93,6 +93,20 @@ export interface Linear {
   zeroPoint: number;
   /** The bias's address, or 0. */
   bias: number;
+  /** Each row's sum (int32, n of them), for qmmr. */
+  wsum: number;
+}
+
+/** Writes the sums of n rows of k int8 (at `w`) as int32 at `at`. */
+export function writeRowSums(heap: ArrayBuffer, w: number, n: number, k: number, at: number): number {
+  const src = new Int8Array(heap, w, n * k);
+  const dst = new Int32Array(heap, at, n);
+  for (let j = 0; j < n; j++) {
+    let s = 0;
+    for (let i = j * k, end = i + k; i < end; i++) s += src[i];
+    dst[j] = s;
+  }
+  return at;
 }
 
 /**
