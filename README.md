@@ -42,8 +42,8 @@ Without them, the engine runs on one thread.
 
 | Model | Download | Memory | WER (FLEURS vi) | Best for |
 |---|---|---|---|---|
-| `phowhisper-base` | 77 MB | 160 MB | 13% | phones, any device |
-| `phowhisper-small` | 250 MB | 440 MB | 8.8% | computers |
+| `phowhisper-base` | 77 MB | 140 MB | 13% | phones, any device |
+| `phowhisper-small` | 250 MB | 360 MB | 8.8% | computers |
 
 ## Results
 
@@ -84,13 +84,15 @@ FLEURS's Vietnamese test set (`npm run eval-data`), greedy decoding, the engine 
 | small | relaxed | 4 | 0.46 | 5.0 | **0.073** |
 - PhoWhisper writes in lowercase, without punctuation, and spells numbers out. The references use digits, so its scores count every number as errors.
 
+- **The cross-attention cache is int8**, with a scale per row of 64. That is a quarter of the memory, 28 MB instead of 110 for small. Its scores are computed in int32, with the query quantized to 16 bits. On 60 recordings it changed little: base WER 17.7 → 17.8%, small 13.7 → 13.6%. The figures in the table above were measured before this change: 160 and 440 MB, now 140 and 360.
+
 ### How it compares with ONNX Runtime Web
 
 On the same int8 files:
 
 - **Accuracy is the same.** The decoder gives the same tokens as ONNX Runtime's (443 of 443 steps for PhoWhisper-small). The encoder's output is within 25–27 dB of ONNX Runtime's; ONNX Runtime's own int8 encoder is within 16 dB of fp32.
 - **The decoder is 4–7× faster a token.** M4, PhoWhisper-small: 8.6 ms on one thread, against 37 ms for ONNX Runtime on four (PhoWhisper-base: 2.9 against 17.7). ONNX Runtime copies the decoder's whole cache in and out at every step (110 MB of cross-attention keys and values for small). Here the caches stay where they are written.
-- **It fits on phones.** On the iPhone 13 Pro Max, ONNX Runtime crashed the page whenever it held an encoder and a decoder at once, unless both were int8 on the CPU. Its WebGPU encoder crashed the page even next to our decoder with PhoWhisper-base. This engine runs PhoWhisper-small in 440 MB.
+- **It fits on phones.** On the iPhone 13 Pro Max, ONNX Runtime crashed the page whenever it held an encoder and a decoder at once, unless both were int8 on the CPU. Its WebGPU encoder crashed the page even next to our decoder with PhoWhisper-base. This engine ran PhoWhisper-small there in 440 MB (360 MB now).
 
 ## The benches
 
@@ -122,7 +124,11 @@ Tests: `npm test`. The engine's tests against ONNX Runtime also need `WHISPER_MO
   - Int8 matrix products with exact int32 sums: `i32x4.dot_i16x8_s`, or, where relaxed SIMD is, `i32x4.relaxed_dot_i8x16_i7x16_add_s`. Its second operand must be 7-bit for the same result everywhere, so each uint8 activation is split in two (q = hi·128 + lo).
   - Attention with a SIMD exp.
   - DynamicQuantizeLinear, LayerNorm, GELU (erf).
-- **`src/wasm-encoder.ts`, `src/wasm-decoder.ts`**: Whisper's encoder and decoder. Their weights are found in the ONNX graphs by node name (`src/onnx.ts`, `src/weights.ts`). Every layer quantizes its input as the ONNX graph does. The two convolutions are computed as matrix products.
+- **`src/wasm-encoder.ts`, `src/wasm-decoder.ts`**: Whisper's encoder and decoder.
+  - Their weights are found in the ONNX graphs by node name (`src/onnx.ts`, `src/weights.ts`).
+  - Every layer quantizes its input as the ONNX graph does.
+  - The two convolutions are computed as matrix products.
+  - The decoder keeps its cross-attention cache as int8 (`rowquant`, `attend8`).
 - **`src/pool.ts`**: the threads. Helper workers share the engine's memory and each takes a slice of every step: rows of a matrix product, query rows or heads of attention. They meet through Atomics, so handing out a step costs microseconds.
 - **`src/engine.ts`, `src/worker.ts`, `src/index.ts`**: the engine, its worker, and the API.
 
@@ -139,7 +145,6 @@ These led to the engine above.
 
 ## Next
 
-- **Less memory for small.** Its cross-attention cache could be int8 or fp16 (110 MB today).
 - **Long audio.** Today windows are cut every 30 seconds; cut them at pauses instead, and add timestamps.
 - **A build for bundlers**, and the npm package.
 

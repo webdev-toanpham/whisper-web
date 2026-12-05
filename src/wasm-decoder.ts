@@ -40,11 +40,13 @@ interface Layer {
   ffnNorm: Norm;
   fc1: Linear;
   fc2: Linear;
-  /** Caches: heads × positions × 64 floats each. */
+  /** Caches: heads × positions × 64 floats each; the cross-attention's int8 (and scales) if crossInt8. */
   selfKeys: number;
   selfValues: number;
   crossKeys: number;
   crossValues: number;
+  crossKeyScales: number;
+  crossValueScales: number;
 }
 
 // ── Quantizing as DynamicQuantizeLinear does ──────────────────────────────────────────
@@ -149,6 +151,11 @@ export interface WasmDecoderOptions {
   frames?: number;
   /** Positions the self-attention cache holds: the prompt and the tokens written (256). */
   positions?: number;
+  /**
+   * The cross-attention's keys and values as int8, a scale per row (default): a quarter of the
+   * memory (110 MB → 28 MB for small), the same transcripts on FLEURS. false: float32.
+   */
+  crossInt8?: boolean;
 }
 
 export class WasmDecoder {
@@ -169,6 +176,9 @@ export class WasmDecoder {
   private readonly embed: Linear;
   private readonly embedZero: number;
   private readonly relaxed: boolean;
+  private readonly crossInt8: boolean;
+  /** float32 room for one cross-attention cache, before rowquant (crossInt8). */
+  private readonly crossTemp: number;
   /** Activations' room: int16 (qmm), or two byte arrays of xElems (qmmr), and their zero point. */
   private readonly xElems: number;
   private zx = 0;
@@ -212,14 +222,18 @@ export class WasmDecoder {
       size += Math.ceil(bytes / 16) * 16;
       return at;
     };
+    this.crossInt8 = options.crossInt8 ?? true;
     const plan = { layers: [] as { w: number[]; bias: number[]; caches: number[]; sums: number[] }[] };
     for (let l = 0; l < layers; l++) {
       const w = [d * d, d * d, d * d, d * d, d * d, d * d, d * d, d * d, ffn * d, d * ffn].map(alloc);
       const bias = [d, d, d, d, d, d, ffn, d].map((n) => alloc(n * 4));
-      const caches = [this.maxPositions, this.maxPositions, this.frames, this.frames].map((n) => alloc(this.heads * n * HEAD * 4));
+      const self = [this.maxPositions, this.maxPositions].map((n) => alloc(this.heads * n * HEAD * 4));
+      const rows = this.heads * this.frames;
+      const cross = this.crossInt8 ? [rows * HEAD, rows * HEAD, rows * 4, rows * 4].map(alloc) : [rows * HEAD * 4, rows * HEAD * 4].map(alloc).concat([0, 0]);
       const sums = [d, d, d, d, d, d, d, d, ffn, d].map((n) => alloc(n * 4));
-      plan.layers.push({ w, bias, caches, sums });
+      plan.layers.push({ w, bias, caches: [...self, ...cross], sums });
     }
+    this.crossTemp = this.crossInt8 ? alloc(this.heads * this.frames * HEAD * 4) : 0;
     const embedAt = alloc(vocabRows * d);
     const embedSums = alloc(vocabRows * 4);
     this.xElems = Math.max(this.frames * d, ffn);
@@ -267,6 +281,8 @@ export class WasmDecoder {
         selfValues: caches[1],
         crossKeys: caches[2],
         crossValues: caches[3],
+        crossKeyScales: caches[4],
+        crossValueScales: caches[5],
       });
     }
     // The embedding: int8 = byte − 128 (byte ^ 0x80); extra rows zero.
@@ -330,10 +346,12 @@ export class WasmDecoder {
     const s = this.quantizeIn(encoderStates, frames * d);
     const head = this.frames * HEAD * 4;
     for (const L of this.layers) {
-      for (const [P, dst] of [[L.crossK, L.crossKeys], [L.crossV, L.crossValues]] as const) {
+      for (const [P, cache, scales] of [[L.crossK, L.crossKeys, L.crossKeyScales], [L.crossV, L.crossValues, L.crossValueScales]] as const) {
         const scale = fround(s * P.scale);
+        const dst = this.crossInt8 ? this.crossTemp : cache;
         if (this.relaxed) this.exec.qmmRowsR(this.xq, this.xq + this.xElems, frames, P.w, d, d, scale, P.bias, dst, HEAD * 4, head, P.zeroPoint, this.zx, P.wsum, 7);
         else this.exec.qmmRows(this.xq, frames, P.w, d, d, scale, P.bias, dst, HEAD * 4, head, P.zeroPoint);
+        if (this.crossInt8) for (let h = 0; h < this.heads; h++) this.exec.rowquant(dst + h * head, frames, cache + h * this.frames * HEAD, scales + h * this.frames * 4);
       }
     }
     this.t = 0;
@@ -377,7 +395,8 @@ export class WasmDecoder {
       s = this.quantizeIn(a);
       this.linear(L.crossQ, s, this.q);
       for (let i = 0; i < d; i++) q[i] = fround(q[i] * this.qScale);
-      this.exec.attendHeads(this.q, L.crossKeys, L.crossValues, this.windowFrames, heads, crossHead, this.att);
+      if (this.crossInt8) this.exec.attendHeads8(this.q, L.crossKeys, L.crossKeyScales, L.crossValues, L.crossValueScales, this.windowFrames, heads, this.frames * HEAD, this.frames * 4, this.att);
+      else this.exec.attendHeads(this.q, L.crossKeys, L.crossValues, this.windowFrames, heads, crossHead, this.att);
       s = this.quantizeIn(att);
       this.linear(L.crossOut, s, this.y);
       for (let i = 0; i < d; i++) h[i] += y[i];

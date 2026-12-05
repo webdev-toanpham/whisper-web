@@ -73,6 +73,10 @@ const v = {
   extHigh: simd(0x88), // i16x8.extend_high_i8x16_s
   narrow: simd(0x85), // i16x8.narrow_i32x4_s
   narrowU8: simd(0x66), // i8x16.narrow_i16x8_u
+  narrowI8: simd(0x65), // i8x16.narrow_i16x8_s
+  ext32Low: simd(0xa7), // i32x4.extend_low_i16x8_s
+  ext32High: simd(0xa8), // i32x4.extend_high_i16x8_s
+  convert: simd(0xfa), // f32x4.convert_i32x4_s
   i8shrU: simd(0x6d), // i8x16.shr_u
   i8splat: simd(0x0f),
   rdot: simd(0x113), // i32x4.relaxed_dot_i8x16_i7x16_add_s (relaxed SIMD)
@@ -552,6 +556,138 @@ export const RELAXED_SIMD: boolean = (() => {
   }
 })();
 
+// ── int8 attention caches: rowquant, attend8 ──────────────────────────────────────────
+
+// rowquant(src, rows, dst, scales): each row of 64 floats as 64 int8 and a scale (absmax / 127).
+const rowquantCode = body(locals([[4, I32], [2, F32], [4, V128]]), [
+  // params src 0, rows 1, dst 2, scales 3; locals r 4, p 5, d 6, s 7; absmax 8, inv 9; m 10, a 11, b 12, vi 13
+  ...get(0), ...set(5), ...get(2), ...set(6), ...get(3), ...set(7),
+  ...i32(0), ...set(4),
+  ...BLOCK, ...LOOP,
+  ...get(4), ...get(1), ...op.geU, ...brIf(1),
+  ...v.zero(), ...set(10),
+  ...Array.from({ length: 16 }, (_, d) => [...get(10), ...get(5), ...v.load(16 * d), ...v.fabs, ...v.fmax, ...set(10)]).flat(),
+  ...get(10), ...v.f32lane(0), ...get(10), ...v.f32lane(1), ...op.fmax, ...get(10), ...v.f32lane(2), ...get(10), ...v.f32lane(3), ...op.fmax, ...op.fmax, ...set(8),
+  ...get(7), ...get(8), ...f32(1 / 127), ...op.fmul, ...f32Store(),
+  ...get(8), ...f32(0), ...[0x5e], // f32.gt
+  ...IF(F32), ...f32(127), ...get(8), ...op.fdiv, ...ELSE, ...f32(0), ...END,
+  ...v.f32splat, ...set(13),
+  ...Array.from({ length: 4 }, (_, c) => [
+    ...get(6),
+    ...get(5), ...v.load(64 * c), ...get(13), ...v.fmul, ...v.fnearest, ...v.truncSat,
+    ...get(5), ...v.load(64 * c + 16), ...get(13), ...v.fmul, ...v.fnearest, ...v.truncSat, ...v.narrow,
+    ...get(5), ...v.load(64 * c + 32), ...get(13), ...v.fmul, ...v.fnearest, ...v.truncSat,
+    ...get(5), ...v.load(64 * c + 48), ...get(13), ...v.fmul, ...v.fnearest, ...v.truncSat, ...v.narrow,
+    ...v.narrowI8, ...v.store(16 * c),
+  ]).flat(),
+  ...get(5), ...i32(256), ...op.add, ...set(5),
+  ...get(6), ...i32(64), ...op.add, ...set(6),
+  ...get(7), ...i32(4), ...op.add, ...set(7),
+  ...get(4), ...i32(1), ...op.add, ...set(4),
+  ...br(0), ...END, ...END,
+]);
+
+// attend8(q, keys, kscales, values, vscales, t, heads, stride, sstride, out, sc): attend, with
+// keys and values as int8 rows (rowquant) and their scales; each head's rows `stride` bytes
+// apart, its scales `sstride`. Scores in int32: q quantized to int16 per head, times the keys.
+const B8 = { q: 0, k: 1, ks: 2, v: 3, vs: 4, t: 5, heads: 6, stride: 7, sstride: 8, out: 9, sc: 10 };
+const B8L = { h: 11, kp: 12, vp: 13, i: 14, t4: 15, qh: 16, ksp: 17, vsp: 18 };
+const B8F = { max: 19, sum: 20, sq: 21 };
+const B8V = { q16: Array.from({ length: 8 }, (_, c) => 22 + c), acc: Array.from({ length: 16 }, (_, d) => 30 + d), s: 46, x: 47, n: 48, p: 49, m: 50, kv: 51, w: 52 };
+const attend8Code = body(
+  locals([
+    [8, I32], // h, kp, vp, i, t4, qh, ksp, vsp
+    [3, F32], // max, sum, sq
+    [31, V128], // q16 ×8, acc ×16, s, x, n, p, m, kv, w
+  ]),
+  [
+    ...get(B8.t), ...i32(3), ...op.add, ...i32(-4), ...op.and, ...set(B8L.t4),
+    ...i32(0), ...set(B8L.h),
+    ...BLOCK, ...LOOP, // heads
+    ...get(B8L.h), ...get(B8.heads), ...op.geU, ...brIf(1),
+    ...get(B8.q), ...get(B8L.h), ...i32(8), ...op.shl, ...op.add, ...set(B8L.qh),
+    // q as int16: sq = absmax / 32767
+    ...v.zero(), ...set(B8V.m),
+    ...Array.from({ length: 16 }, (_, d) => [...get(B8V.m), ...get(B8L.qh), ...v.load(16 * d), ...v.fabs, ...v.fmax, ...set(B8V.m)]).flat(),
+    ...get(B8V.m), ...v.f32lane(0), ...get(B8V.m), ...v.f32lane(1), ...op.fmax, ...get(B8V.m), ...v.f32lane(2), ...get(B8V.m), ...v.f32lane(3), ...op.fmax, ...op.fmax,
+    ...tee(B8F.sum), ...f32(1 / 32767), ...op.fmul, ...set(B8F.sq),
+    ...get(B8F.sum), ...f32(0), ...[0x5e],
+    ...IF(F32), ...f32(32767), ...get(B8F.sum), ...op.fdiv, ...ELSE, ...f32(0), ...END,
+    ...v.f32splat, ...set(B8V.w),
+    ...B8V.q16.flatMap((r, c) => [
+      ...get(B8L.qh), ...v.load(32 * c), ...get(B8V.w), ...v.fmul, ...v.fnearest, ...v.truncSat,
+      ...get(B8L.qh), ...v.load(32 * c + 16), ...get(B8V.w), ...v.fmul, ...v.fnearest, ...v.truncSat,
+      ...v.narrow, ...set(r),
+    ]),
+    ...get(B8.k), ...get(B8L.h), ...get(B8.stride), ...op.mul, ...op.add, ...set(B8L.kp),
+    ...get(B8.ks), ...get(B8L.h), ...get(B8.sstride), ...op.mul, ...op.add, ...set(B8L.ksp),
+    // scores
+    ...f32(-3.4e38), ...set(B8F.max),
+    ...i32(0), ...set(B8L.i),
+    ...BLOCK, ...LOOP,
+    ...get(B8L.i), ...get(B8.t), ...op.geU, ...brIf(1),
+    ...v.zero(), ...set(B8V.s),
+    ...Array.from({ length: 4 }, (_, c) => [
+      ...get(B8L.kp), ...v.load(16 * c), ...set(B8V.kv),
+      ...get(B8V.s), ...get(B8V.kv), ...v.extLow, ...get(B8V.q16[2 * c]), ...v.dot, ...v.i32add,
+      ...get(B8V.kv), ...v.extHigh, ...get(B8V.q16[2 * c + 1]), ...v.dot, ...v.i32add, ...set(B8V.s),
+    ]).flat(),
+    ...get(B8.sc), ...get(B8L.i), ...i32(2), ...op.shl, ...op.add,
+    ...hsumI(B8V.s), ...op.fconvertI32S, ...get(B8F.sq), ...op.fmul, ...get(B8L.ksp), ...f32Load(), ...op.fmul,
+    ...tee(B8F.sum), ...f32Store(),
+    ...get(B8F.max), ...get(B8F.sum), ...op.fmax, ...set(B8F.max),
+    ...get(B8L.kp), ...i32(64), ...op.add, ...set(B8L.kp),
+    ...get(B8L.ksp), ...i32(4), ...op.add, ...set(B8L.ksp),
+    ...get(B8L.i), ...i32(1), ...op.add, ...set(B8L.i),
+    ...br(0), ...END, ...END,
+    // padding
+    ...BLOCK, ...LOOP,
+    ...get(B8L.i), ...get(B8L.t4), ...op.geU, ...brIf(1),
+    ...get(B8.sc), ...get(B8L.i), ...i32(2), ...op.shl, ...op.add, ...f32(-3.4e38), ...f32Store(),
+    ...get(B8L.i), ...i32(1), ...op.add, ...set(B8L.i),
+    ...br(0), ...END, ...END,
+    // exp(s − max), and their sum
+    ...v.zero(), ...set(B8V.p),
+    ...get(B8F.max), ...v.f32splat, ...set(B8V.s),
+    ...i32(0), ...set(B8L.i),
+    ...BLOCK, ...LOOP,
+    ...get(B8L.i), ...get(B8L.t4), ...op.geU, ...brIf(1),
+    ...get(B8.sc), ...get(B8L.i), ...i32(2), ...op.shl, ...op.add,
+    ...get(B8.sc), ...get(B8L.i), ...i32(2), ...op.shl, ...op.add, ...v.load(), ...get(B8V.s), ...v.fsub,
+    ...expOf(B8V.x, B8V.n),
+    ...tee(B8V.x), ...v.store(),
+    ...get(B8V.p), ...get(B8V.x), ...v.fadd, ...set(B8V.p),
+    ...get(B8L.i), ...i32(4), ...op.add, ...set(B8L.i),
+    ...br(0), ...END, ...END,
+    ...f32(1), ...hsumF(B8V.p), ...op.fdiv, ...set(B8F.sum),
+    // weighted sum of the values: p_i · scale_i · row_i
+    ...B8V.acc.flatMap((r) => [...v.zero(), ...set(r)]),
+    ...get(B8.v), ...get(B8L.h), ...get(B8.stride), ...op.mul, ...op.add, ...set(B8L.vp),
+    ...get(B8.vs), ...get(B8L.h), ...get(B8.sstride), ...op.mul, ...op.add, ...set(B8L.vsp),
+    ...i32(0), ...set(B8L.i),
+    ...BLOCK, ...LOOP,
+    ...get(B8L.i), ...get(B8.t), ...op.geU, ...brIf(1),
+    ...get(B8.sc), ...get(B8L.i), ...i32(2), ...op.shl, ...op.add, ...f32Load(), ...get(B8L.vsp), ...f32Load(), ...op.fmul, ...v.f32splat, ...set(B8V.p),
+    ...Array.from({ length: 4 }, (_, c) => [
+      ...get(B8L.vp), ...v.load(16 * c), ...set(B8V.kv),
+      ...get(B8V.kv), ...v.extLow, ...set(B8V.m),
+      ...get(B8V.acc[4 * c]), ...get(B8V.p), ...get(B8V.m), ...v.ext32Low, ...v.convert, ...v.fmul, ...v.fadd, ...set(B8V.acc[4 * c]),
+      ...get(B8V.acc[4 * c + 1]), ...get(B8V.p), ...get(B8V.m), ...v.ext32High, ...v.convert, ...v.fmul, ...v.fadd, ...set(B8V.acc[4 * c + 1]),
+      ...get(B8V.kv), ...v.extHigh, ...set(B8V.m),
+      ...get(B8V.acc[4 * c + 2]), ...get(B8V.p), ...get(B8V.m), ...v.ext32Low, ...v.convert, ...v.fmul, ...v.fadd, ...set(B8V.acc[4 * c + 2]),
+      ...get(B8V.acc[4 * c + 3]), ...get(B8V.p), ...get(B8V.m), ...v.ext32High, ...v.convert, ...v.fmul, ...v.fadd, ...set(B8V.acc[4 * c + 3]),
+    ]).flat(),
+    ...get(B8L.vp), ...i32(64), ...op.add, ...set(B8L.vp),
+    ...get(B8L.vsp), ...i32(4), ...op.add, ...set(B8L.vsp),
+    ...get(B8L.i), ...i32(1), ...op.add, ...set(B8L.i),
+    ...br(0), ...END, ...END,
+    ...get(B8F.sum), ...v.f32splat, ...set(B8V.p),
+    ...B8V.acc.flatMap((r, d) => [...get(B8.out), ...get(B8L.h), ...i32(8), ...op.shl, ...op.add, ...get(r), ...get(B8V.p), ...v.fmul, ...v.store(16 * d)]),
+    ...get(B8L.h), ...i32(1), ...op.add, ...set(B8L.h),
+    ...br(0), ...END, ...END,
+  ],
+);
+
 // ── The module ────────────────────────────────────────────────────────────────────────
 
 const fn = (params: number[]) => [0x60, ...vec(params.map((t) => [t])), 0];
@@ -563,6 +699,8 @@ const FUNCTIONS = [
   { name: 'layernorm', type: fn([I32, I32, I32, I32, I32, F32, I32]), code: layernormCode },
   { name: 'gelu', type: fn([I32, I32]), code: geluCode },
   { name: 'add', type: fn([I32, I32, I32]), code: addCode },
+  { name: 'rowquant', type: fn([I32, I32, I32, I32]), code: rowquantCode },
+  { name: 'attend8', type: fn(new Array(11).fill(I32)), code: attend8Code },
 ];
 
 const RELAXED_FUNCTIONS = [
@@ -591,6 +729,8 @@ export interface Kernels {
   layernorm(x: number, rows: number, d: number, gamma: number, beta: number, eps: number, out: number): void;
   gelu(x: number, n: number): void;
   add(dst: number, src: number, n: number): void;
+  rowquant(src: number, rows: number, dst: number, scales: number): void;
+  attend8(q: number, keys: number, kscales: number, values: number, vscales: number, t: number, heads: number, stride: number, sstride: number, out: number, sc: number): void;
   /** With relaxed SIMD only. */
   qmmr?(xhi: number, xlo: number, m: number, w: number, n: number, k: number, scale: number, bias: number, dst: number, dstRow: number, dstHead: number, wzp: number, zx: number, wsum: number, shift: number): void;
   quantsplit?(x: number, n: number, scale: number, zp: number, hi: number, lo: number): void;

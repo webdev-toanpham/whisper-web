@@ -10,7 +10,7 @@
 
 import { kernels, type Kernels } from './kernels';
 
-export const OP = { qmmRows: 1, qmmCols: 2, attendRows: 3, attendHeads: 4, gelu: 5, add: 6, quant: 7, minmax: 8, layernorm: 9, qmmRowsR: 10, qmmColsR: 11, quantSplit: 12, stop: 99 } as const;
+export const OP = { qmmRows: 1, qmmCols: 2, attendRows: 3, attendHeads: 4, gelu: 5, add: 6, quant: 7, minmax: 8, layernorm: 9, qmmRowsR: 10, qmmColsR: 11, quantSplit: 12, rowquant: 13, attendHeads8: 14, stop: 99 } as const;
 
 // Control block (Int32Array): sequence, done count, op, memory, total, align, then the arguments.
 const C = { seq: 0, done: 1, op: 2, mem: 3, total: 4, align: 5, args: 6 };
@@ -82,6 +82,14 @@ export function runSlice(k: Kernels, op: number, a: ArrayLike<number>, from: num
     case OP.quantSplit:
       // x, n, scale, zp, hi, lo
       k.quantsplit!(a[0] + from * 4, to - from, a[2], a[3], a[4] + from, a[5] + from);
+      return;
+    case OP.rowquant:
+      // src, rows, dst, scales — rows [from, to)
+      k.rowquant(a[0] + from * 256, to - from, a[2] + from * 64, a[3] + from * 4);
+      return;
+    case OP.attendHeads8:
+      // q, keys, kscales, values, vscales, t, heads, stride, sstride, out, sc, scBytes — heads [from, to)
+      k.attend8(a[0] + from * 256, a[1] + from * a[7], a[2] + from * a[8], a[3] + from * a[7], a[4] + from * a[8], a[5], to - from, a[7], a[8], a[9] + from * 256, a[10] + index * a[11]);
       return;
   }
 }
@@ -304,6 +312,16 @@ export class Exec {
   /** qmmr over few rows, split by output columns (relaxed SIMD). */
   qmmColsR(xhi: number, xlo: number, m: number, w: number, n: number, k: number, scale: number, bias: number, dst: number, dstRow: number, dstHead: number, wzp: number, zx: number, wsum: number, shift: number): void {
     this.run(OP.qmmColsR, n, dstHead ? 64 : 4, [xhi, xlo, m, w, n, k, scale, bias, dst, dstRow, dstHead, wzp, zx, wsum, shift]);
+  }
+
+  /** Rows of 64 floats as int8 and a scale each (split by rows). */
+  rowquant(src: number, rows: number, dst: number, scales: number): void {
+    this.run(OP.rowquant, rows, 1, [src, rows, dst, scales]);
+  }
+
+  /** Attention for one query over int8 keys and values (rowquant), split by heads. */
+  attendHeads8(q: number, keys: number, kscales: number, values: number, vscales: number, t: number, heads: number, stride: number, sstride: number, out: number): void {
+    this.run(OP.attendHeads8, heads, 1, [q, keys, kscales, values, vscales, t, heads, stride, sstride, out, this.scratch, this.scBytes]);
   }
 
   /** x quantized to uint8, as hi = q >> 7 and lo = q & 127 (relaxed SIMD). */

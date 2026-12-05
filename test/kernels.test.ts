@@ -191,3 +191,38 @@ describe.skipIf(!RELAXED_SIMD)('relaxed SIMD', () => {
     for (let i = 0; i < n; i++) expect(hi[i] * 128 + lo[i] - zp).toBe(q16[i]);
   });
 });
+
+describe('rowquant, attend8', () => {
+  it('quantize rows to int8 and attend about as attend does', () => {
+    const heads = 3;
+    const t = 41;
+    const rows = 48; // room per head
+    const f = new Float32Array(heap());
+    const [Q, KF, VF, K8, V8, KS, VS, OUT, OUT8, SC] = [0, 4096, 4096 + 147456, 300000, 320000, 340000, 341000, 342000, 343000, 344000];
+    const q = Array.from({ length: heads * 64 }, () => Math.random() - 0.5);
+    f.set(q, Q / 4);
+    for (let i = 0; i < heads * rows * 64; i++) {
+      f[KF / 4 + i] = 2 * Math.random() - 1;
+      f[VF / 4 + i] = Math.random() - 0.5;
+    }
+    for (let h = 0; h < heads; h++) {
+      k.rowquant(KF + h * rows * 256, t, K8 + h * rows * 64, KS + h * rows * 4);
+      k.rowquant(VF + h * rows * 256, t, V8 + h * rows * 64, VS + h * rows * 4);
+    }
+    // a row back from int8: within half a step of the scale
+    const k8 = new Int8Array(heap(), K8, 64);
+    const ks = new Float32Array(heap(), KS, 1)[0];
+    for (let c = 0; c < 64; c++) expect(Math.abs(k8[c] * ks - f[KF / 4 + c])).toBeLessThanOrEqual(ks / 2 + 1e-7);
+    k.attend(Q, KF, VF, t, heads, rows * 256, OUT, SC);
+    k.attend8(Q, K8, KS, V8, VS, t, heads, rows * 64, rows * 4, OUT8, SC);
+    const ref = new Float32Array(heap(), OUT, heads * 64);
+    const got = new Float32Array(heap(), OUT8, heads * 64);
+    let p = 0;
+    let e = 0;
+    for (let i = 0; i < heads * 64; i++) {
+      p += ref[i] ** 2;
+      e += (ref[i] - got[i]) ** 2;
+    }
+    expect(10 * Math.log10(p / e)).toBeGreaterThan(35);
+  });
+});
