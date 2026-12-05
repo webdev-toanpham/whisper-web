@@ -14,20 +14,10 @@
 // calls between two tokens sometimes went the other way.
 
 import { kernels, type Kernels } from './kernels';
-import { floats, int8s, readModel, scalar, uint8s, type OnnxGraph, type OnnxNode, type OnnxTensor } from './onnx';
+import { floats, readModel, scalar, uint8s } from './onnx';
+import { GraphWeights, placeWeights, type Linear } from './weights';
 
 const HEAD = 64;
-
-/** A linear layer in the kernels' memory: n rows of k int8 weights. */
-interface Linear {
-  w: number;
-  n: number;
-  k: number;
-  /** The weights' scale (their zero point is 0). */
-  scale: number;
-  /** Its bias's address, or 0. */
-  bias: number;
-}
 
 interface Norm {
   gamma: Float32Array;
@@ -124,75 +114,13 @@ function layerNorm(x: Float32Array, norm: Norm, eps: number, out: Float32Array):
   for (let i = 0; i < n; i++) out[i] = (x[i] - mean) * inv * norm.gamma[i] + norm.beta[i];
 }
 
-// ── Reading the ONNX graph ────────────────────────────────────────────────────────────
-
-class GraphWeights {
-  private readonly nodes: OnnxNode[] = [];
-  private readonly byOutput = new Map<string, OnnxNode>();
-  readonly graph: OnnxGraph;
-
-  constructor(graph: OnnxGraph) {
-    this.graph = graph;
-    const visit = (g: OnnxGraph) => {
-      for (const n of g.nodes) {
-        this.nodes.push(n);
-        for (const o of n.outputs) this.byOutput.set(o, n);
-        for (const a of Object.values(n.attributes)) if (a && typeof a === 'object' && 'nodes' in a) visit(a as OnnxGraph);
-      }
-    };
-    visit(graph);
-  }
-
-  /** An initializer's possible names: merged models add "_merged_0" (before "_quantized", "_scale"…). */
-  private names(name: string): string[] {
-    const out = [name, `${name}_merged_0`];
-    for (const suffix of ['_quantized', '_scale', '_zero_point'])
-      if (name.endsWith(suffix)) out.push(`${name.slice(0, -suffix.length)}_merged_0${suffix}`);
-    return out;
-  }
-
-  /** An initializer by name. */
-  tensor(name: string): OnnxTensor {
-    for (const n of this.names(name)) {
-      const t = this.graph.initializers.get(n);
-      if (t) return t;
-    }
-    throw new Error(`decoder: no initializer ${name}`);
-  }
-
-  hasTensor(name: string): boolean {
-    return this.names(name).some((n) => this.graph.initializers.has(n));
-  }
-
-  /** A Constant node's value, by its output's name. */
-  constant(output: string): number {
-    const n = this.byOutput.get(output);
-    const t = n?.attributes.value as OnnxTensor | undefined;
-    if (!n || n.opType !== 'Constant' || !t) throw new Error(`decoder: no constant ${output}`);
-    return scalar(t);
-  }
-
-  /** The int8 linear layer whose nodes are named /model/decoder/<path>/MatMul…, with its bias if any. */
-  linear(path: string, bias: string | null): { weights: OnnxTensor; scale: number; bias: Float32Array | null } {
-    const prefix = `/model/decoder/${path}/MatMul`;
-    const mm = this.nodes.find((n) => n.opType === 'MatMulInteger' && n.outputs[0].startsWith(prefix));
-    if (!mm) throw new Error(`decoder: no MatMulInteger for ${path}`);
-    const weights = this.graph.initializers.get(mm.inputs[1]);
-    if (!weights) throw new Error(`decoder: ${path}: weights are not an initializer`);
-    const zp = this.graph.initializers.get(mm.inputs[3]);
-    if (zp && scalar(zp) !== 0) throw new Error(`decoder: ${path}: weights' zero point is not 0`);
-    const mul = this.byOutput.get(`/model/decoder/${path}/MatMul_quant_scales_mul:0`);
-    const scaleName = mul?.inputs.find((i) => this.graph.initializers.has(i));
-    if (!scaleName) throw new Error(`decoder: ${path}: no weight scale`);
-    return { weights, scale: scalar(this.graph.initializers.get(scaleName)!), bias: bias ? floats(this.tensor(bias)) : null };
-  }
-}
-
 // ── The decoder ───────────────────────────────────────────────────────────────────────
 
 export interface WasmDecoderOptions {
   /** Encoder positions (1500 for 30-second windows). */
   frames?: number;
+  /** Positions the self-attention cache holds: the prompt and the tokens written (256). */
+  positions?: number;
 }
 
 export class WasmDecoder {
@@ -209,6 +137,7 @@ export class WasmDecoder {
   private readonly finalNorm: Norm;
   private readonly positions: Float32Array;
   private readonly embed: Linear;
+  private readonly embedZero: number;
   // Buffers in the kernels' memory
   private readonly xq: number;
   private readonly y: number;
@@ -226,16 +155,16 @@ export class WasmDecoder {
     const g = new GraphWeights(readModel(model));
     const embedTokens = g.tensor('model.decoder.embed_tokens.weight_quantized');
     const embedScale = scalar(g.tensor('model.decoder.embed_tokens.weight_scale'));
-    const embedZp = scalar(g.tensor('model.decoder.embed_tokens.weight_zero_point'));
-    if (embedZp !== 128) throw new Error(`decoder: embedding zero point ${embedZp}, expected 128`);
+    // uint8, stored as int8 (byte − 128), so its zero point becomes zp − 128
+    this.embedZero = scalar(g.tensor('model.decoder.embed_tokens.weight_zero_point')) - 128;
     const positions = g.tensor('model.decoder.embed_positions.weight');
     [this.vocab, this.d] = embedTokens.dims;
-    this.maxPositions = positions.dims[0];
+    this.maxPositions = Math.min(positions.dims[0], options.positions ?? 256);
     this.heads = this.d / HEAD;
     this.frames = options.frames ?? 1500;
     let layers = 0;
-    while (g.hasTensor(`model.decoder.layers.${layers}.fc1.bias`)) layers++;
-    this.qScale = g.constant('/model/decoder/layers.0/self_attn/Constant_2_output_0');
+    while (g.has(`model.decoder.layers.${layers}.fc1.bias`)) layers++;
+    this.qScale = g.constantInput('/model/decoder/layers.0/self_attn/Mul');
     this.eps = 1e-5;
 
     // Sizes, then one memory for everything
@@ -267,13 +196,11 @@ export class WasmDecoder {
 
     // Weights: ONNX's k × n int8 matrices, transposed into n rows of k
     const place = (at: number, path: string, biasName: string | null, biasAt: number): Linear => {
-      const { weights, scale, bias } = g.linear(path, biasName);
+      const { weights, zeroPoint, scale } = g.quantized(`/model/decoder/${path}/MatMul`);
       const [k, n] = weights.dims;
-      const src = int8s(weights);
-      const dst = new Int8Array(heap, at, n * k);
-      for (let i = 0; i < k; i++) for (let j = 0, s = i * n; j < n; j++) dst[j * k + i] = src[s + j];
-      if (bias) new Float32Array(heap, biasAt, n).set(bias);
-      return { w: at, n, k, scale, bias: bias ? biasAt : 0 };
+      const placed = placeWeights(heap, at, weights, zeroPoint, n, k, k, (j, i) => i * n + j);
+      if (biasName) new Float32Array(heap, biasAt, n).set(floats(g.tensor(biasName)));
+      return { w: at, n, k, scale, zeroPoint: placed.zeroPoint, bias: biasName ? biasAt : 0 };
     };
     const norm = (name: string): Norm => ({ gamma: floats(g.tensor(`${name}.weight`)).slice(), beta: floats(g.tensor(`${name}.bias`)).slice() });
     for (let l = 0; l < layers; l++) {
@@ -300,11 +227,11 @@ export class WasmDecoder {
         crossValues: caches[3],
       });
     }
-    // The embedding: uint8 with zero point 128, so int8 = byte ^ 0x80; extra rows zero.
+    // The embedding: int8 = byte − 128 (byte ^ 0x80); extra rows zero.
     const emb = new Int8Array(heap, embedAt, vocabRows * d);
     const src = uint8s(embedTokens);
     for (let i = 0; i < src.length; i++) emb[i] = (src[i] ^ 0x80) << 24 >> 24;
-    this.embed = { w: embedAt, n: vocabRows, k: d, scale: embedScale, bias: 0 };
+    this.embed = { w: embedAt, n: vocabRows, k: d, scale: embedScale, zeroPoint: 0, bias: 0 };
     this.positions = floats(positions).slice();
     this.finalNorm = norm('model.decoder.layer_norm');
     this.h = new Float32Array(d);
@@ -330,7 +257,7 @@ export class WasmDecoder {
 
   /** One row through a linear layer, into `dst` (plain) or a cache (head by head). */
   private linear(layer: Linear, xScale: number, dst: number, dstHead = 0): void {
-    this.k.qmm(this.xq, 1, layer.w, layer.n, layer.k, fround(xScale * layer.scale), layer.bias, dst, 0, dstHead);
+    this.k.qmm(this.xq, 1, layer.w, layer.n, layer.k, fround(xScale * layer.scale), layer.bias, dst, 0, dstHead, layer.zeroPoint);
   }
 
   private view(at: number, n: number): Float32Array {
@@ -343,8 +270,8 @@ export class WasmDecoder {
     if (encoderStates.length !== frames * d) throw new Error(`decoder: encoder output of ${encoderStates.length} floats, expected ${frames} × ${d}`);
     const s = quantize(encoderStates, frames * d, new Int16Array(this.memory.buffer, this.xq, frames * d));
     for (const L of this.layers) {
-      this.k.qmm(this.xq, frames, L.crossK.w, d, d, fround(s * L.crossK.scale), 0, L.crossKeys, HEAD * 4, frames * HEAD * 4);
-      this.k.qmm(this.xq, frames, L.crossV.w, d, d, fround(s * L.crossV.scale), L.crossV.bias, L.crossValues, HEAD * 4, frames * HEAD * 4);
+      this.k.qmm(this.xq, frames, L.crossK.w, d, d, fround(s * L.crossK.scale), 0, L.crossKeys, HEAD * 4, frames * HEAD * 4, L.crossK.zeroPoint);
+      this.k.qmm(this.xq, frames, L.crossV.w, d, d, fround(s * L.crossV.scale), L.crossV.bias, L.crossValues, HEAD * 4, frames * HEAD * 4, L.crossV.zeroPoint);
     }
     this.t = 0;
     let logits: Float32Array | null = null;
@@ -363,7 +290,7 @@ export class WasmDecoder {
     if (pos >= this.maxPositions) throw new Error('decoder: too many tokens');
     // The token's embedding, dequantized, and its position's
     const row = new Int8Array(this.memory.buffer, this.embed.w + token * d, d);
-    for (let i = 0; i < d; i++) h[i] = fround(row[i] * this.embed.scale) + this.positions[pos * d + i];
+    for (let i = 0; i < d; i++) h[i] = fround((row[i] - this.embedZero) * this.embed.scale) + this.positions[pos * d + i];
 
     const y = this.view(this.y, Math.max(d, f.length));
     const q = this.view(this.q, d);
@@ -407,8 +334,17 @@ export class WasmDecoder {
     this.t++;
     if (!withLogits) return null;
     layerNorm(h, this.finalNorm, this.eps, a);
-    const s = quantizeFine(a, d, new Int16Array(this.memory.buffer, this.xq, d));
+    const xs = new Int16Array(this.memory.buffer, this.xq, d);
+    const s = quantizeFine(a, d, xs);
     this.linear(this.embed, s, this.y);
-    return this.view(this.y, this.vocab).slice();
+    const logits = this.view(this.y, this.vocab).slice();
+    if (this.embedZero) {
+      // Σ x·(w − zp) = Σ x·w − zp·Σ x: the same for every token
+      let sum = 0;
+      for (let i = 0; i < d; i++) sum += xs[i];
+      const c = fround(-this.embedZero * sum * fround(s * this.embed.scale));
+      for (let i = 0; i < logits.length; i++) logits[i] += c;
+    }
+    return logits;
   }
 }

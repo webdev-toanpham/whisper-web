@@ -1,9 +1,9 @@
 // The models the benches run: ONNX files on Hugging Face, pinned to a revision and checked
 // (SHA-256 for LFS files, the git blob hash for the others).
 //
-// whisper-base/small are OpenAI's weights, converted by onnx-community. PhoWhisper-small is
-// VinAI's Vietnamese fine-tune of whisper-small (BSD-3-Clause), converted by huuquyet (fp32 and
-// int8 only). The same architecture runs equally fast whatever its weights. The three share
+// whisper-base/small are OpenAI's weights, converted by onnx-community. PhoWhisper-base and
+// -small are VinAI's Vietnamese fine-tunes of whisper-base and -small (BSD-3-Clause), converted
+// by huuquyet (fp32 and int8 only). The same architecture runs equally fast whatever its weights. The three share
 // one tokenizer (the same vocab.json and added_tokens.json).
 
 export type Dtype = 'fp32' | 'fp16' | 'int8' | 'q4';
@@ -77,6 +77,23 @@ export const MODELS: Record<string, WhisperModel> = {
       q4: { path: 'onnx/decoder_model_merged_q4.onnx', size: 233149327, sha256: '795c61b344576719c2b249cc9911c78b4cc552c8c6a5407be21a3380a0791b13' },
     },
     generationConfig: { path: 'generation_config.json', size: 3893, gitSha1: '703dc78ee83e87fca3ace72170253cdfe4cd2d13' },
+  },
+  'phowhisper-base': {
+    repo: 'huuquyet/PhoWhisper-base',
+    revision: '7623a803636be73f54c30dfa4ce1c42cdc9bbbcf',
+    mels: 80,
+    layers: 6,
+    heads: 8,
+    headDim: 64,
+    encoder: {
+      fp32: { path: 'onnx/encoder_model.onnx', size: 82461622, sha256: '42a2fb35d4d31cf0f1040df4c04415a297de1718931f8f40804eb3b1de83e8a5' },
+      int8: { path: 'onnx/encoder_model_quantized.onnx', size: 23183302, sha256: 'c6679e3deb48907533a51da9a9c58ae0feab36c074fe826a45ab4ecaff755c44' },
+    },
+    decoder: {
+      fp32: { path: 'onnx/decoder_model_merged.onnx', size: 208491287, sha256: '96ecf3b6999f507430becfb964d7cdc9f60a116d3fccc2a990585ffb9b735ae0' },
+      int8: { path: 'onnx/decoder_model_merged_quantized.onnx', size: 53617059, sha256: '7aab16e3dce2b8a64a9f2f551766146c0ac8183d5218e4738d92b4aca5f5345a' },
+    },
+    generationConfig: { path: 'generation_config.json', size: 3832, gitSha1: '6237d7497bf0f1126f69db4d24ed5c406a78fcaf' },
   },
   'phowhisper-small': {
     repo: 'huuquyet/PhoWhisper-small',

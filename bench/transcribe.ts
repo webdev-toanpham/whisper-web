@@ -124,7 +124,7 @@ async function runOne(c: Config, gpu: unknown): Promise<Result> {
   const decBytes = (await hubBytes(m, decFile, bench.log)).bytes;
   const decoder = c.decEp === 'kernels' ? new WasmDecoder(decBytes) : await Decoder.create(ort, decBytes, c.decEp, { layers: m.layers, heads: m.heads, headDim: m.headDim }, mem);
   r.loadMs = Math.round(performance.now() - t0);
-  bench.log(`  decoder ready, ${r.loadMs} ms`);
+  bench.log(`  decoder ready, ${r.loadMs} ms${decoder instanceof WasmDecoder ? `, ${Math.round(decoder.bytes / 1e6)} MB` : ''}`);
 
   const prompt = ['<|startoftranscript|>', '<|vi|>', '<|transcribe|>', '<|notimestamps|>'].map((t) => tok.id(t));
   const eot = tok.id('<|endoftext|>');

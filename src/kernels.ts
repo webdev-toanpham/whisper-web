@@ -1,12 +1,15 @@
-// WebAssembly SIMD kernels for the decoder's steps (decoder.ts), with their data in the
-// module's memory, which JavaScript reads too: one copy of everything. The module is a few
-// hundred bytes, assembled here rather than shipped as a binary.
+// WebAssembly SIMD kernels for the encoder and the decoder (wasm-encoder.ts, wasm-decoder.ts),
+// with their data in the module's memory, which JavaScript reads too: one copy of everything.
+// The module is a few kilobytes, assembled here rather than shipped as a binary.
 //
 // - qmm: rows of activations (int16, their quantization's zero point already taken away)
-//   times int8 weight rows, int32 sums (i32x4.dot_i16x8_s), then scaled, a bias added, and
-//   stored either plainly or head by head (for attention caches).
-// - attend: one query per head against cached keys and values: scores, softmax (a SIMD exp),
-//   then the values' weighted sum.
+//   times int8 weight rows, int32 sums (i32x4.dot_i16x8_s), the weights' zero point taken
+//   into account, then scaled, a bias added, and stored plainly or head by head.
+// - attend: one query per head against keys and values: scores, softmax (a SIMD exp), then
+//   the values' weighted sum.
+// - minmax, quant: DynamicQuantizeLinear's two passes (range, then uint8 values), the
+//   values written minus their zero point, as int16 for qmm.
+// - layernorm, gelu (erf), add: the steps between.
 
 // ── Assembling ────────────────────────────────────────────────────────────────────────
 
@@ -42,11 +45,13 @@ const i32 = (n: number) => [0x41, ...sleb(n)];
 const f32 = (x: number) => [0x43, ...f32bytes(x)];
 const op = {
   add: [0x6a], sub: [0x6b], mul: [0x6c], and: [0x71], shl: [0x74], shrU: [0x76],
-  ltU: [0x49], geU: [0x4f], eqz: [0x45], ne: [0x47],
-  fadd: [0x92], fsub: [0x93], fmul: [0x94], fdiv: [0x95], fmax: [0x97],
+  ltU: [0x49], geU: [0x4f], eqz: [0x45],
+  fadd: [0x92], fsub: [0x93], fmul: [0x94], fdiv: [0x95], fmin: [0x96], fmax: [0x97], fsqrt: [0x91],
   fconvertI32S: [0xb2],
 };
 const [BLOCK, LOOP, END] = [[0x02, 0x40], [0x03, 0x40], [0x0b]];
+const IF = (type: number) => [0x04, type];
+const ELSE = [0x05];
 const brIf = (d: number) => [0x0d, d];
 const br = (d: number) => [0x0c, d];
 const f32Load = (offset = 0) => [0x2a, 2, ...uleb(offset)];
@@ -57,21 +62,31 @@ const v = {
   store: (offset = 0) => simd(0x0b, 4, ...uleb(offset)),
   const: (bytes: number[]) => simd(0x0c, ...bytes),
   zero: () => simd(0x0c, ...new Array(16).fill(0)),
+  i16splat: simd(0x10),
+  i32splat: simd(0x11),
   f32splat: simd(0x13),
   i32lane: (l: number) => simd(0x1b, l),
   f32lane: (l: number) => simd(0x1f, l),
+  and: simd(0x4e),
+  or: simd(0x50),
   extLow: simd(0x87), // i16x8.extend_low_i8x16_s
   extHigh: simd(0x88), // i16x8.extend_high_i8x16_s
+  narrow: simd(0x85), // i16x8.narrow_i32x4_s
   dot: simd(0xba), // i32x4.dot_i16x8_s
   i32add: simd(0xae),
   i32shl: simd(0xab),
+  i32min: simd(0xb6),
+  i32max: simd(0xb8),
+  fabs: simd(0xe0),
+  fneg: simd(0xe1),
   fadd: simd(0xe4),
   fsub: simd(0xe5),
   fmul: simd(0xe6),
+  fdiv: simd(0xe7),
+  fmin: simd(0xe8),
   fmax: simd(0xe9),
   fnearest: simd(0x6a),
   truncSat: simd(0xf8), // i32x4.trunc_sat_f32x4_s
-  convert: simd(0xfa), // f32x4.convert_i32x4_s
 };
 const fconst4 = (x: number) => v.const([...f32bytes(x), ...f32bytes(x), ...f32bytes(x), ...f32bytes(x)]);
 const iconst4 = (x: number) => v.const(new Array(4).fill(0).flatMap(() => [...new Uint8Array(Int32Array.of(x).buffer)]));
@@ -83,16 +98,47 @@ const body = (decl: number[], code: number[]) => {
   const content = [...decl, ...code, ...END];
   return [...uleb(content.length), ...content];
 };
+/** for (p = from; p < to; p += step) { code } — p, to: locals. */
+const loopTo = (p: number, to: number, step: number, code: number[]) => [
+  ...BLOCK, ...LOOP,
+  ...get(p), ...get(to), ...op.geU, ...brIf(1),
+  ...code,
+  ...get(p), ...i32(step), ...op.add, ...set(p),
+  ...br(0), ...END, ...END,
+];
+const hsumF = (a: number) => [...get(a), ...v.f32lane(0), ...get(a), ...v.f32lane(1), ...op.fadd, ...get(a), ...v.f32lane(2), ...get(a), ...v.f32lane(3), ...op.fadd, ...op.fadd];
+const hsumI = (a: number) => [...get(a), ...v.i32lane(0), ...get(a), ...v.i32lane(1), ...op.add, ...get(a), ...v.i32lane(2), ...op.add, ...get(a), ...v.i32lane(3), ...op.add];
+
+/**
+ * exp(x) of the f32x4 on the stack, for x ≤ 0 (Cephes' expf): x = n·ln2 + r, e^r by a
+ * polynomial, 2^n put in the exponent. xl, nl: two v128 locals it uses.
+ */
+const expOf = (xl: number, nl: number) => [
+  ...fconst4(-87.3), ...v.fmax, ...set(xl),
+  ...get(xl), ...fconst4(Math.LOG2E), ...v.fmul, ...v.fnearest, ...set(nl),
+  ...get(xl), ...get(nl), ...fconst4(0.693359375), ...v.fmul, ...v.fsub,
+  ...get(nl), ...fconst4(-2.12194440e-4), ...v.fmul, ...v.fsub, ...set(xl), // r
+  ...fconst4(1.9875691500e-4),
+  ...get(xl), ...v.fmul, ...fconst4(1.3981999507e-3), ...v.fadd,
+  ...get(xl), ...v.fmul, ...fconst4(8.3334519073e-3), ...v.fadd,
+  ...get(xl), ...v.fmul, ...fconst4(4.1665795894e-2), ...v.fadd,
+  ...get(xl), ...v.fmul, ...fconst4(1.6666665459e-1), ...v.fadd,
+  ...get(xl), ...v.fmul, ...fconst4(5.0000001201e-1), ...v.fadd,
+  ...get(xl), ...v.fmul, ...get(xl), ...v.fmul, // · r²
+  ...get(xl), ...v.fadd, ...fconst4(1), ...v.fadd, // + r + 1
+  ...get(nl), ...v.truncSat, ...iconst4(127), ...v.i32add, ...i32(23), ...v.i32shl, // 2^n
+  ...v.fmul,
+];
 
 // ── qmm ───────────────────────────────────────────────────────────────────────────────
 
-// qmm(x, m, w, n, k, scale, bias, dst, dstRow, dstHead): for r < m, j < n:
-//   y = f32(Σ_k x[r][k]·w[j][k]) · scale (+ bias[j] if bias)
+// qmm(x, m, w, n, k, scale, bias, dst, dstRow, dstHead, wzp): for r < m, j < n:
+//   y = f32(Σ_k x[r][k]·(w[j][k] − wzp)) · scale (+ bias[j] if bias)
 // x: m rows of k int16, w: n rows of k int8; n a multiple of 4, k of 16. y goes to
 // dst + r·dstRow + j·4, or, if dstHead, to dst + r·dstRow + (j / 64)·dstHead + (j % 64)·4.
-const Q = { x: 0, m: 1, w: 2, n: 3, k: 4, scale: 5, bias: 6, dst: 7, dstRow: 8, dstHead: 9 };
-const QL = { r: 10, xr: 11, j: 12, w0: 13, xp: 14, wp: 15, xend: 16, k2: 17, k3: 18, addr: 19, jq: 20 };
-const QV = { a: [21, 22, 23, 24], xl: 25, xh: 26, wv: 27 };
+const Q = { x: 0, m: 1, w: 2, n: 3, k: 4, scale: 5, bias: 6, dst: 7, dstRow: 8, dstHead: 9, wzp: 10 };
+const QL = { r: 11, xr: 12, j: 13, w0: 14, xp: 15, wp: 16, xend: 17, k2: 18, k3: 19, addr: 20, jq: 21, rowsum: 22 };
+const QV = { a: [23, 24, 25, 26], xl: 27, xh: 28, wv: 29, ones: 30 };
 const rowDot = (q: number, kOffset: number[]) => [
   ...get(QV.a[q]),
   ...get(QL.wp), ...kOffset, ...v.load(), ...set(QV.wv),
@@ -100,24 +146,24 @@ const rowDot = (q: number, kOffset: number[]) => [
   ...get(QV.wv), ...v.extHigh, ...get(QV.xh), ...v.dot, ...v.i32add,
   ...set(QV.a[q]),
 ];
-const hsum = (a: number) => [...get(a), ...v.i32lane(0), ...get(a), ...v.i32lane(1), ...op.add, ...get(a), ...v.i32lane(2), ...op.add, ...get(a), ...v.i32lane(3), ...op.add];
 const qmmStore = (q: number) => [
   // jq = j + q; addr = dst + r·dstRow + (dstHead ? (jq >> 6)·dstHead + (jq & 63)·4 : jq·4)
   ...get(QL.j), ...i32(q), ...op.add, ...set(QL.jq),
   ...get(Q.dst), ...get(QL.r), ...get(Q.dstRow), ...op.mul, ...op.add,
   ...get(Q.dstHead), ...op.eqz,
-  0x04, I32, // if (result i32)
+  ...IF(I32),
   ...get(QL.jq), ...i32(2), ...op.shl,
-  0x05, // else
+  ...ELSE,
   ...get(QL.jq), ...i32(6), ...op.shrU, ...get(Q.dstHead), ...op.mul, ...get(QL.jq), ...i32(63), ...op.and, ...i32(2), ...op.shl, ...op.add,
   ...END,
   ...op.add, ...set(QL.addr),
   ...get(QL.addr),
-  ...hsum(QV.a[q]), ...op.fconvertI32S, ...get(Q.scale), ...op.fmul,
+  ...hsumI(QV.a[q]), ...get(Q.wzp), ...get(QL.rowsum), ...op.mul, ...op.sub,
+  ...op.fconvertI32S, ...get(Q.scale), ...op.fmul,
   ...get(Q.bias),
-  0x04, F32, // if (result f32)
+  ...IF(F32),
   ...get(Q.bias), ...get(QL.jq), ...i32(2), ...op.shl, ...op.add, ...f32Load(),
-  0x05,
+  ...ELSE,
   ...f32(0),
   ...END,
   ...op.fadd,
@@ -125,17 +171,31 @@ const qmmStore = (q: number) => [
 ];
 const qmmCode = body(
   locals([
-    [11, I32], // r, xr, j, w0, xp, wp, xend, k2, k3, addr, jq
-    [7, V128], // a0..a3, xl, xh, wv
+    [12, I32], // r, xr, j, w0, xp, wp, xend, k2, k3, addr, jq, rowsum
+    [8, V128], // a0..a3, xl, xh, wv, ones
   ]),
   [
     ...get(Q.k), ...i32(1), ...op.shl, ...set(QL.k2),
     ...get(Q.k), ...i32(3), ...op.mul, ...set(QL.k3),
+    ...i32(1), ...v.i16splat, ...set(QV.ones),
     ...get(Q.x), ...set(QL.xr),
     ...i32(0), ...set(QL.r),
     ...BLOCK, ...LOOP, // rows
     ...get(QL.r), ...get(Q.m), ...op.geU, ...brIf(1),
     ...get(QL.xr), ...get(QL.k2), ...op.add, ...set(QL.xend),
+    // the row's sum, for the weights' zero point
+    ...i32(0), ...set(QL.rowsum),
+    ...get(Q.wzp),
+    ...IF(0x40),
+    ...v.zero(), ...set(QV.a[0]),
+    ...get(QL.xr), ...set(QL.xp),
+    ...LOOP,
+    ...get(QV.a[0]), ...get(QL.xp), ...v.load(), ...get(QV.ones), ...v.dot, ...v.i32add, ...set(QV.a[0]),
+    ...get(QL.xp), ...i32(16), ...op.add, ...tee(QL.xp),
+    ...get(QL.xend), ...op.ltU, ...brIf(0),
+    ...END,
+    ...hsumI(QV.a[0]), ...set(QL.rowsum),
+    ...END,
     ...get(Q.w), ...set(QL.w0),
     ...i32(0), ...set(QL.j),
     ...BLOCK, ...LOOP, // groups of 4 weight rows
@@ -174,25 +234,6 @@ const A = { q: 0, keys: 1, values: 2, t: 3, heads: 4, headStride: 5, out: 6, sc:
 const AL = { h: 8, kp: 9, vp: 10, i: 11, t4: 12, qh: 13 };
 const AF = { max: 14, sum: 15 };
 const AV = { q: Array.from({ length: 16 }, (_, d) => 16 + d), acc: Array.from({ length: 16 }, (_, d) => 32 + d), s: 48, x: 49, n: 50, p: 51 };
-
-// exp(x) of a f32x4 on the stack, for x ≤ 0 (Cephes' expf): x = n·ln2 + r, e^r by a polynomial, 2^n into the exponent.
-const expSimd = [
-  ...fconst4(-87.3), ...v.fmax, ...set(AV.x),
-  ...get(AV.x), ...fconst4(Math.LOG2E), ...v.fmul, ...v.fnearest, ...set(AV.n),
-  ...get(AV.x), ...get(AV.n), ...fconst4(0.693359375), ...v.fmul, ...v.fsub,
-  ...get(AV.n), ...fconst4(-2.12194440e-4), ...v.fmul, ...v.fsub, ...set(AV.x), // r
-  ...fconst4(1.9875691500e-4),
-  ...get(AV.x), ...v.fmul, ...fconst4(1.3981999507e-3), ...v.fadd,
-  ...get(AV.x), ...v.fmul, ...fconst4(8.3334519073e-3), ...v.fadd,
-  ...get(AV.x), ...v.fmul, ...fconst4(4.1665795894e-2), ...v.fadd,
-  ...get(AV.x), ...v.fmul, ...fconst4(1.6666665459e-1), ...v.fadd,
-  ...get(AV.x), ...v.fmul, ...fconst4(5.0000001201e-1), ...v.fadd,
-  ...get(AV.x), ...v.fmul, ...get(AV.x), ...v.fmul, // · r²
-  ...get(AV.x), ...v.fadd, ...fconst4(1), ...v.fadd, // + r + 1
-  ...get(AV.n), ...v.truncSat, ...iconst4(127), ...v.i32add, ...i32(23), ...v.i32shl, // 2^n
-  ...v.fmul,
-];
-
 const attendCode = body(
   locals([
     [6, I32], // h, kp, vp, i, t4, qh
@@ -200,7 +241,7 @@ const attendCode = body(
     [36, V128], // q ×16, acc ×16, s, x, n, p
   ]),
   [
-    // t4 = t rounded up to 4; pad sc[t..t4) so that exp gives 0
+    // t4 = t rounded up to 4; sc[t..t4) padded so that exp gives about 0
     ...get(A.t), ...i32(3), ...op.add, ...i32(-4), ...op.and, ...set(AL.t4),
     ...i32(0), ...set(AL.h),
     ...BLOCK, ...LOOP, // heads
@@ -217,7 +258,7 @@ const attendCode = body(
     ...AV.q.slice(1).flatMap((r, d) => [...get(r), ...get(AL.kp), ...v.load(16 * (d + 1)), ...v.fmul, ...v.fadd]),
     ...set(AV.s),
     ...get(A.sc), ...get(AL.i), ...i32(2), ...op.shl, ...op.add,
-    ...get(AV.s), ...v.f32lane(0), ...get(AV.s), ...v.f32lane(1), ...op.fadd, ...get(AV.s), ...v.f32lane(2), ...get(AV.s), ...v.f32lane(3), ...op.fadd, ...op.fadd,
+    ...hsumF(AV.s),
     ...tee(AF.sum), ...f32Store(),
     ...get(AF.max), ...get(AF.sum), ...op.fmax, ...set(AF.max),
     ...get(AL.kp), ...i32(256), ...op.add, ...set(AL.kp),
@@ -229,23 +270,20 @@ const attendCode = body(
     ...get(A.sc), ...get(AL.i), ...i32(2), ...op.shl, ...op.add, ...f32(-3.4e38), ...f32Store(),
     ...get(AL.i), ...i32(1), ...op.add, ...set(AL.i),
     ...br(0), ...END, ...END,
-    // exp(s - max), and their sum
+    // exp(s − max), and their sum
     ...v.zero(), ...set(AV.p),
-    ...get(AF.max), ...v.f32splat, ...set(AV.n), // reused below; exp overwrites n, so keep max in s
-    ...get(AV.n), ...set(AV.s),
+    ...get(AF.max), ...v.f32splat, ...set(AV.s),
     ...i32(0), ...set(AL.i),
     ...BLOCK, ...LOOP,
     ...get(AL.i), ...get(AL.t4), ...op.geU, ...brIf(1),
     ...get(A.sc), ...get(AL.i), ...i32(2), ...op.shl, ...op.add, // address, for the store
     ...get(A.sc), ...get(AL.i), ...i32(2), ...op.shl, ...op.add, ...v.load(), ...get(AV.s), ...v.fsub,
-    ...expSimd,
+    ...expOf(AV.x, AV.n),
     ...tee(AV.x), ...v.store(),
     ...get(AV.p), ...get(AV.x), ...v.fadd, ...set(AV.p),
     ...get(AL.i), ...i32(4), ...op.add, ...set(AL.i),
     ...br(0), ...END, ...END,
-    ...f32(1),
-    ...get(AV.p), ...v.f32lane(0), ...get(AV.p), ...v.f32lane(1), ...op.fadd, ...get(AV.p), ...v.f32lane(2), ...get(AV.p), ...v.f32lane(3), ...op.fadd, ...op.fadd,
-    ...op.fdiv, ...set(AF.sum), // 1 / Σ
+    ...f32(1), ...hsumF(AV.p), ...op.fdiv, ...set(AF.sum), // 1 / Σ
     // weighted sum of the values
     ...AV.acc.flatMap((r) => [...v.zero(), ...set(r)]),
     ...get(A.values), ...get(AL.h), ...get(A.headStride), ...op.mul, ...op.add, ...set(AL.vp),
@@ -264,33 +302,175 @@ const attendCode = body(
   ],
 );
 
+// ── minmax, quant ─────────────────────────────────────────────────────────────────────
+
+// minmax(x, n, out): out[0] = min(0, x[0, n)), out[1] = max(0, x[0, n)); n a multiple of 4.
+const minmaxCode = body(locals([[2, I32], [3, V128]]), [
+  // params x 0, n 1, out 2; locals p 3, end 4, lo 5, hi 6, x 7
+  ...v.zero(), ...set(5), ...v.zero(), ...set(6),
+  ...get(0), ...set(3),
+  ...get(0), ...get(1), ...i32(2), ...op.shl, ...op.add, ...set(4),
+  ...loopTo(3, 4, 16, [
+    ...get(3), ...v.load(), ...set(7),
+    ...get(5), ...get(7), ...v.fmin, ...set(5),
+    ...get(6), ...get(7), ...v.fmax, ...set(6),
+  ]),
+  ...get(2),
+  ...get(5), ...v.f32lane(0), ...get(5), ...v.f32lane(1), ...op.fmin, ...get(5), ...v.f32lane(2), ...get(5), ...v.f32lane(3), ...op.fmin, ...op.fmin,
+  ...f32Store(0),
+  ...get(2),
+  ...get(6), ...v.f32lane(0), ...get(6), ...v.f32lane(1), ...op.fmax, ...get(6), ...v.f32lane(2), ...get(6), ...v.f32lane(3), ...op.fmax, ...op.fmax,
+  ...f32Store(4),
+]);
+
+// quant(x, n, scale, zp, out): out[i] = clamp(round(x[i] / scale) + zp, 0, 255) − zp as int16
+// (round half to even); n a multiple of 8.
+const quantCode = body(locals([[3, I32], [4, V128]]), [
+  // params x 0, n 1, scale 2 (f32), zp 3, out 4; locals p 5, end 6, o 7, s 8, lo 9, hi 10, a 11
+  ...get(2), ...v.f32splat, ...set(8),
+  ...i32(0), ...get(3), ...op.sub, ...v.i32splat, ...set(9),
+  ...i32(255), ...get(3), ...op.sub, ...v.i32splat, ...set(10),
+  ...get(0), ...set(5), ...get(4), ...set(7),
+  ...get(0), ...get(1), ...i32(2), ...op.shl, ...op.add, ...set(6),
+  ...loopTo(5, 6, 32, [
+    ...get(7),
+    ...get(5), ...v.load(0), ...get(8), ...v.fdiv, ...v.fnearest, ...v.truncSat, ...get(9), ...v.i32max, ...get(10), ...v.i32min,
+    ...get(5), ...v.load(16), ...get(8), ...v.fdiv, ...v.fnearest, ...v.truncSat, ...get(9), ...v.i32max, ...get(10), ...v.i32min,
+    ...v.narrow, ...v.store(),
+    ...get(7), ...i32(16), ...op.add, ...set(7),
+  ]),
+]);
+
+// ── layernorm, gelu, add ──────────────────────────────────────────────────────────────
+
+// layernorm(x, rows, d, gamma, beta, eps, out): each row of d floats normalized as the
+// graphs compute it (mean, then the mean of squared differences); d a multiple of 4.
+const layernormCode = body(locals([[6, I32], [2, F32], [4, V128]]), [
+  // params x 0, rows 1, d 2, gamma 3, beta 4, eps 5 (f32), out 6
+  // locals r 7, p 8, end 9, g 10, b 11, o 12, mean 13, inv 14, acc 15, t 16, mv 17, iv 18
+  ...i32(0), ...set(7),
+  ...BLOCK, ...LOOP,
+  ...get(7), ...get(1), ...op.geU, ...brIf(1),
+  // mean
+  ...v.zero(), ...set(15),
+  ...get(0), ...get(7), ...get(2), ...op.mul, ...i32(2), ...op.shl, ...op.add, ...set(8),
+  ...get(8), ...get(2), ...i32(2), ...op.shl, ...op.add, ...set(9),
+  ...loopTo(8, 9, 16, [...get(15), ...get(8), ...v.load(), ...v.fadd, ...set(15)]),
+  ...hsumF(15), ...get(2), ...op.fconvertI32S, ...op.fdiv, ...tee(13), ...v.f32splat, ...set(17),
+  // variance
+  ...v.zero(), ...set(15),
+  ...get(0), ...get(7), ...get(2), ...op.mul, ...i32(2), ...op.shl, ...op.add, ...set(8),
+  ...loopTo(8, 9, 16, [...get(8), ...v.load(), ...get(17), ...v.fsub, ...tee(16), ...get(16), ...v.fmul, ...get(15), ...v.fadd, ...set(15)]),
+  ...f32(1), ...hsumF(15), ...get(2), ...op.fconvertI32S, ...op.fdiv, ...get(5), ...op.fadd, ...op.fsqrt, ...op.fdiv, ...v.f32splat, ...set(18),
+  // (x − mean) · inv · gamma + beta
+  ...get(0), ...get(7), ...get(2), ...op.mul, ...i32(2), ...op.shl, ...op.add, ...set(8),
+  ...get(6), ...get(7), ...get(2), ...op.mul, ...i32(2), ...op.shl, ...op.add, ...set(12),
+  ...get(3), ...set(10), ...get(4), ...set(11),
+  ...loopTo(8, 9, 16, [
+    ...get(12),
+    ...get(8), ...v.load(), ...get(17), ...v.fsub, ...get(18), ...v.fmul, ...get(10), ...v.load(), ...v.fmul, ...get(11), ...v.load(), ...v.fadd,
+    ...v.store(),
+    ...get(10), ...i32(16), ...op.add, ...set(10),
+    ...get(11), ...i32(16), ...op.add, ...set(11),
+    ...get(12), ...i32(16), ...op.add, ...set(12),
+  ]),
+  ...get(7), ...i32(1), ...op.add, ...set(7),
+  ...br(0), ...END, ...END,
+]);
+
+// gelu(x, n): x · (1 + erf(x / √2)) / 2 in place, erf by Abramowitz and Stegun 7.1.26
+// (error under 1.5e-7); n a multiple of 4.
+const geluCode = body(locals([[2, I32], [7, V128]]), [
+  // params x 0, n 1; locals p 2, end 3, x 4, z 5, a 6, t 7, ex 8, en 9, y 10
+  ...get(0), ...set(2),
+  ...get(0), ...get(1), ...i32(2), ...op.shl, ...op.add, ...set(3),
+  ...loopTo(2, 3, 16, [
+    ...get(2), ...v.load(), ...tee(4), ...fconst4(1.4142135381698608), ...v.fdiv, ...tee(5), ...v.fabs, ...set(6),
+    ...fconst4(1), ...fconst4(1), ...get(6), ...fconst4(0.3275911), ...v.fmul, ...v.fadd, ...v.fdiv, ...set(7), // t
+    ...fconst4(1.061405429), ...get(7), ...v.fmul, ...fconst4(-1.453152027), ...v.fadd,
+    ...get(7), ...v.fmul, ...fconst4(1.421413741), ...v.fadd,
+    ...get(7), ...v.fmul, ...fconst4(-0.284496736), ...v.fadd,
+    ...get(7), ...v.fmul, ...fconst4(0.254829592), ...v.fadd,
+    ...get(7), ...v.fmul, ...set(10), // the polynomial
+    ...get(6), ...get(6), ...v.fmul, ...v.fneg, ...expOf(8, 9), // e^(−a²)
+    ...get(10), ...v.fmul, ...set(10),
+    ...fconst4(1), ...get(10), ...v.fsub, // erf(|z|)
+    ...get(5), ...iconst4(-0x80000000), ...v.and, ...v.or, // with z's sign
+    ...fconst4(1), ...v.fadd, ...get(4), ...v.fmul, ...fconst4(0.5), ...v.fmul, ...set(10),
+    ...get(2), ...get(10), ...v.store(),
+  ]),
+]);
+
+// add(dst, src, n): dst[i] += src[i]; n a multiple of 4.
+const addCode = body(locals([[3, I32]]), [
+  // params dst 0, src 1, n 2; locals p 3, q 4, end 5
+  ...get(0), ...set(3), ...get(1), ...set(4),
+  ...get(0), ...get(2), ...i32(2), ...op.shl, ...op.add, ...set(5),
+  ...loopTo(3, 5, 16, [
+    ...get(3), ...get(3), ...v.load(), ...get(4), ...v.load(), ...v.fadd, ...v.store(),
+    ...get(4), ...i32(16), ...op.add, ...set(4),
+  ]),
+]);
+
 // ── The module ────────────────────────────────────────────────────────────────────────
 
-function moduleBytes(): Uint8Array {
-  const qmmType = [0x60, ...vec([I32, I32, I32, I32, I32, F32, I32, I32, I32, I32].map((t) => [t])), 0];
-  const attendType = [0x60, ...vec(new Array(8).fill([I32])), 0];
+const fn = (params: number[]) => [0x60, ...vec(params.map((t) => [t])), 0];
+const FUNCTIONS = [
+  { name: 'qmm', type: fn([I32, I32, I32, I32, I32, F32, I32, I32, I32, I32, I32]), code: qmmCode },
+  { name: 'attend', type: fn(new Array(8).fill(I32)), code: attendCode },
+  { name: 'minmax', type: fn([I32, I32, I32]), code: minmaxCode },
+  { name: 'quant', type: fn([I32, I32, F32, I32, I32]), code: quantCode },
+  { name: 'layernorm', type: fn([I32, I32, I32, I32, I32, F32, I32]), code: layernormCode },
+  { name: 'gelu', type: fn([I32, I32]), code: geluCode },
+  { name: 'add', type: fn([I32, I32, I32]), code: addCode },
+];
+
+function moduleBytes(shared: boolean): Uint8Array {
   return Uint8Array.from([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...section(1, vec([qmmType, attendType])),
-    ...section(2, vec([[...str('env'), ...str('memory'), 0x02, 0x00, 0x01]])), // memory import, min 1 page
-    ...section(3, vec([[0], [1]])),
-    ...section(7, vec([
-      [...str('qmm'), 0x00, 0],
-      [...str('attend'), 0x00, 1],
-    ])),
-    ...section(10, vec([qmmCode, attendCode])),
+    ...section(1, vec(FUNCTIONS.map((f) => f.type))),
+    // memory import: min 1 page; a shared memory needs a maximum (65536 pages, 4 GB)
+    ...section(2, vec([[...str('env'), ...str('memory'), 0x02, ...(shared ? [0x03, 0x01, ...uleb(65536)] : [0x00, 0x01])]])),
+    ...section(3, vec(FUNCTIONS.map((_, i) => [i]))),
+    ...section(7, vec(FUNCTIONS.map((f, i) => [...str(f.name), 0x00, i]))),
+    ...section(10, vec(FUNCTIONS.map((f) => f.code))),
   ]);
 }
 
 export interface Kernels {
-  qmm(x: number, m: number, w: number, n: number, k: number, scale: number, bias: number, dst: number, dstRow: number, dstHead: number): void;
+  qmm(x: number, m: number, w: number, n: number, k: number, scale: number, bias: number, dst: number, dstRow: number, dstHead: number, wzp: number): void;
   attend(q: number, keys: number, values: number, t: number, heads: number, headStride: number, out: number, sc: number): void;
+  minmax(x: number, n: number, out: number): void;
+  quant(x: number, n: number, scale: number, zp: number, out: number): void;
+  layernorm(x: number, rows: number, d: number, gamma: number, beta: number, eps: number, out: number): void;
+  gelu(x: number, n: number): void;
+  add(dst: number, src: number, n: number): void;
 }
 
-let compiled: WebAssembly.Module | null = null;
+const compiled = new Map<boolean, WebAssembly.Module>();
 
-/** The kernels, working in `memory`. */
+/** The kernels, working in `memory` (which may be shared, for workers). */
 export function kernels(memory: WebAssembly.Memory): Kernels {
-  compiled ??= new WebAssembly.Module(moduleBytes() as Uint8Array<ArrayBuffer>);
-  return new WebAssembly.Instance(compiled, { env: { memory } }).exports as unknown as Kernels;
+  const shared = typeof SharedArrayBuffer !== 'undefined' && memory.buffer instanceof SharedArrayBuffer;
+  let m = compiled.get(shared);
+  if (!m) compiled.set(shared, (m = new WebAssembly.Module(moduleBytes(shared) as Uint8Array<ArrayBuffer>)));
+  return new WebAssembly.Instance(m, { env: { memory } }).exports as unknown as Kernels;
+}
+
+// ── DynamicQuantizeLinear's scale and zero point ──────────────────────────────────────
+
+const fround = Math.fround;
+
+/** Round half to even (std::nearbyint). */
+export function roundEven(x: number): number {
+  const f = Math.floor(x);
+  const d = x - f;
+  return d > 0.5 ? f + 1 : d < 0.5 ? f : f % 2 === 0 ? f : f + 1;
+}
+
+/** DynamicQuantizeLinear's uint8 scale and zero point for a range [lo, hi] that holds 0. */
+export function quantParams(lo: number, hi: number): { scale: number; zp: number } {
+  const scale = fround(fround(hi - lo) / 255);
+  if (scale === 0) return { scale: 0, zp: 0 };
+  return { scale, zp: Math.min(255, Math.max(0, roundEven(fround(0 - fround(lo / scale))))) };
 }

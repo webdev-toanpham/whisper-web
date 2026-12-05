@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { kernels } from '../src/kernels';
+import { kernels, quantParams, roundEven } from '../src/kernels';
 
 const memory = new WebAssembly.Memory({ initial: 64 });
 const k = kernels(memory);
@@ -28,9 +28,20 @@ describe('qmm', () => {
   };
 
   it('computes exact int32 sums, scaled, with a bias', () => {
-    k.qmm(X, M, W, N, K, 0.01, B, D, N * 4, 0);
+    k.qmm(X, M, W, N, K, 0.01, B, D, N * 4, 0, 0);
     const y = new Float32Array(heap(), D, M * N);
     for (let r = 0; r < M; r++) for (let j = 0; j < N; j++) expect(y[r * N + j]).toBe(Math.fround(Math.fround(Math.fround(sums(r, j)) * Math.fround(0.01)) + bias[j]));
+  });
+
+  it("takes the weights' zero point away", () => {
+    k.qmm(X, M, W, N, K, 1, 0, D, N * 4, 0, -3);
+    const y = new Float32Array(heap(), D, M * N);
+    for (let r = 0; r < M; r++)
+      for (let j = 0; j < N; j++) {
+        let s = 0;
+        for (let i = 0; i < K; i++) s += x[r * K + i] * (w[j * K + i] + 3);
+        expect(y[r * N + j]).toBe(s);
+      }
   });
 
   it('stores head by head', () => {
@@ -39,7 +50,7 @@ describe('qmm', () => {
     const W2 = 8192;
     const D2 = 32768;
     const w2 = fill(new Int8Array(heap(), W2, N2 * K), () => Math.floor(Math.random() * 255) - 127);
-    k.qmm(X, M, W2, N2, K, 1, 0, D2, 256, 4096);
+    k.qmm(X, M, W2, N2, K, 1, 0, D2, 256, 4096, 0);
     const y = new Float32Array(heap());
     for (let r = 0; r < M; r++)
       for (let j = 0; j < N2; j++) {
@@ -84,5 +95,64 @@ describe('attend', () => {
         expect(f[OUT / 4 + h * 64 + c]).toBeCloseTo(o, 5);
       }
     }
+  });
+});
+
+describe('minmax, quant', () => {
+  it('give DynamicQuantizeLinear\'s range and values', () => {
+    const n = 24;
+    const f = new Float32Array(heap(), 0, n);
+    for (let i = 0; i < n; i++) f[i] = Math.sin(i * 1.7) * 3 + 0.5;
+    k.minmax(0, n, 256);
+    const [lo, hi] = new Float32Array(heap(), 256, 2);
+    expect(lo).toBe(Math.min(0, ...f));
+    expect(hi).toBe(Math.max(0, ...f));
+    const { scale, zp } = quantParams(lo, hi);
+    k.quant(0, n, scale, zp, 512);
+    const q = new Int16Array(heap(), 512, n);
+    for (let i = 0; i < n; i++) expect(q[i]).toBe(Math.min(255, Math.max(0, roundEven(Math.fround(f[i] / scale)) + zp)) - zp);
+  });
+});
+
+describe('layernorm, gelu, add', () => {
+  it('normalize rows', () => {
+    const d = 8;
+    const x = new Float32Array(heap(), 0, 2 * d);
+    const g = new Float32Array(heap(), 128, d);
+    const b = new Float32Array(heap(), 256, d);
+    for (let i = 0; i < 2 * d; i++) x[i] = Math.cos(i) * 4;
+    for (let i = 0; i < d; i++) (g[i] = 1 + i / 10), (b[i] = i / 5 - 0.3);
+    k.layernorm(0, 2, d, 128, 256, 1e-5, 512);
+    const y = new Float32Array(heap(), 512, 2 * d);
+    for (let r = 0; r < 2; r++) {
+      const row = Array.from(x.subarray(r * d, (r + 1) * d));
+      const mean = row.reduce((a, c) => a + c) / d;
+      const variance = row.reduce((a, c) => a + (c - mean) ** 2, 0) / d;
+      for (let i = 0; i < d; i++) expect(y[r * d + i]).toBeCloseTo(((row[i] - mean) / Math.sqrt(variance + 1e-5)) * g[i] + b[i], 5);
+    }
+  });
+
+  it('apply GELU (erf) in place, and add', () => {
+    const n = 16;
+    const x = new Float32Array(heap(), 0, n);
+    const ref = Array.from({ length: n }, (_, i) => (i - 8) * 0.7);
+    x.set(ref);
+    k.gelu(0, n);
+    // erf by its series, to 1e-12
+    const erf = (z: number) => {
+      let s = 0;
+      let t = z;
+      for (let m = 0; m < 60; m++) {
+        s += t / (2 * m + 1);
+        t *= (-z * z) / (m + 1);
+      }
+      return (2 / Math.sqrt(Math.PI)) * s;
+    };
+    for (let i = 0; i < n; i++) expect(x[i]).toBeCloseTo(ref[i] * 0.5 * (1 + erf(ref[i] / Math.SQRT2)), 5);
+    const src = new Float32Array(heap(), 256, n);
+    src.fill(1.5);
+    const before = Array.from(x);
+    k.add(0, 256, n);
+    for (let i = 0; i < n; i++) expect(x[i]).toBe(Math.fround(before[i] + 1.5));
   });
 });
