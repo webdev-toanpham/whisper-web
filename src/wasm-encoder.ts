@@ -201,10 +201,16 @@ export class WasmEncoder {
     this.exec.qmmRows(x, rows, L.w, L.n, L.k, fround(xScale * L.scale), L.bias, dst, dstRow, dstHead, L.zeroPoint);
   }
 
-  /** The encoder's output for one window's log-mel ([mels][frames]): [positions][d] floats, a view valid until the next run. */
+  /**
+   * The encoder's output for one window's log-mel ([mels][frames]): [frames / 2][d] floats, a
+   * view valid until the next run. Whisper was trained on 3000 frames (30 s); fewer (an even
+   * number) make a shorter window, as whisper.cpp's audio_ctx does.
+   */
   run(mel: Float32Array): Float32Array {
-    const { d, ffn, frames, positions: T, mels, heads } = this;
-    if (mel.length !== mels * frames) throw new Error(`encoder: log-mel of ${mel.length} floats, expected ${mels} × ${frames}`);
+    const { d, ffn, mels, heads } = this;
+    const frames = mel.length / mels;
+    const T = frames / 2;
+    if (!Number.isInteger(T) || frames > this.frames || frames < 2) throw new Error(`encoder: log-mel of ${mel.length} floats, expected ${mels} × an even number of frames up to ${this.frames}`);
     const heap = this.memory.buffer;
     const k = this.exec;
 
@@ -239,8 +245,8 @@ export class WasmEncoder {
     k.gelu(this.h, T * d);
     k.add(this.h, this.pos, T * d);
 
-    // layers
-    const headStride = T * HEAD * 4;
+    // layers (keys and values head by head, room for the longest window)
+    const headStride = this.positions * HEAD * 4;
     for (const L of this.layers) {
       k.layernorm(this.h, T, d, L.selfNorm.gamma, L.selfNorm.beta, this.eps, this.a);
       s = this.quantize(this.a, T * d);

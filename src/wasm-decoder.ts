@@ -151,6 +151,8 @@ export class WasmDecoder {
   private readonly a: Float32Array;
   private readonly f: Float32Array;
   private t = 0;
+  /** Encoder positions in this window. */
+  private windowFrames = 0;
 
   /** From an int8 ONNX decoder's bytes (they can be dropped afterwards). */
   constructor(model: Uint8Array, options: WasmDecoderOptions & EngineOptions = {}) {
@@ -279,14 +281,16 @@ export class WasmDecoder {
     return new Float32Array(this.memory.buffer, at, n);
   }
 
-  /** Starts a window: the encoder's output (frames × d floats), then the prompt. Returns the last position's logits. */
+  /** Starts a window: the encoder's output (positions × d floats), then the prompt. Returns the last position's logits. */
   start(encoderStates: Float32Array, prompt: number[]): Float32Array {
-    const { d, frames } = this;
-    if (encoderStates.length !== frames * d) throw new Error(`decoder: encoder output of ${encoderStates.length} floats, expected ${frames} × ${d}`);
+    const { d } = this;
+    const frames = encoderStates.length / d;
+    if (!Number.isInteger(frames) || frames > this.frames || frames < 1) throw new Error(`decoder: encoder output of ${encoderStates.length} floats, expected up to ${this.frames} × ${d}`);
+    this.windowFrames = frames;
     const s = quantize(encoderStates, frames * d, new Int16Array(this.memory.buffer, this.xq, frames * d));
     for (const L of this.layers) {
-      this.exec.qmmRows(this.xq, frames, L.crossK.w, d, d, fround(s * L.crossK.scale), 0, L.crossKeys, HEAD * 4, frames * HEAD * 4, L.crossK.zeroPoint);
-      this.exec.qmmRows(this.xq, frames, L.crossV.w, d, d, fround(s * L.crossV.scale), L.crossV.bias, L.crossValues, HEAD * 4, frames * HEAD * 4, L.crossV.zeroPoint);
+      this.exec.qmmRows(this.xq, frames, L.crossK.w, d, d, fround(s * L.crossK.scale), 0, L.crossKeys, HEAD * 4, this.frames * HEAD * 4, L.crossK.zeroPoint);
+      this.exec.qmmRows(this.xq, frames, L.crossV.w, d, d, fround(s * L.crossV.scale), L.crossV.bias, L.crossValues, HEAD * 4, this.frames * HEAD * 4, L.crossV.zeroPoint);
     }
     this.t = 0;
     let logits: Float32Array | null = null;
@@ -329,7 +333,7 @@ export class WasmDecoder {
       s = this.quantizeIn(a);
       this.linear(L.crossQ, s, this.q);
       for (let i = 0; i < d; i++) q[i] = fround(q[i] * this.qScale);
-      this.exec.attendHeads(this.q, L.crossKeys, L.crossValues, this.frames, heads, crossHead, this.att);
+      this.exec.attendHeads(this.q, L.crossKeys, L.crossValues, this.windowFrames, heads, crossHead, this.att);
       s = this.quantizeIn(att);
       this.linear(L.crossOut, s, this.y);
       for (let i = 0; i < d; i++) h[i] += y[i];

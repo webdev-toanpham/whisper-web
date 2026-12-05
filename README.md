@@ -21,6 +21,7 @@ const { text, stats } = await whisper.transcribe(samples); // Float32Array, 16 k
 - The engine runs in a worker, so the page stays responsive.
 - `Whisper.load()` downloads the model's files once, then reads them from the Cache API.
 - Audio longer than 30 seconds is transcribed 30 seconds at a time.
+- Shorter audio gets a window as long as itself plus 1 s of silence, rather than Whisper's full 30 seconds. On recordings of about 12 seconds that is twice as fast. Pass `{ window: 'full' }` to `transcribe()` for 30-second windows, a little more accurate with `phowhisper-small` (below).
 
 Options:
 
@@ -60,7 +61,16 @@ FLEURS's Vietnamese test set (`npm run eval-data`), greedy decoding, the engine 
 | | base | 3 | 1.52 | 4.4 | **0.165** | | |
 | | small | 2 | 8.01 | 12.0 | 0.836 | 5.6 | 8.1 |
 
-- The M4 runs used 20 recordings (239 s of speech), the iPhone runs 10. The encoder runs once per 30-second window, so recordings of about 12 seconds pay for more audio than they have.
+- These runs used 30-second windows: 20 recordings (239 s of speech) on the M4, 10 on the iPhone. With windows the length of the audio (the default now), the M4 is about twice as fast (60 recordings, 4 threads):
+
+| Model | Window | Encoder s | RTF | CER % | WER % |
+|---|---|---|---|---|---|
+| base | 30 s | 0.58 | 0.067 | 10.4 | 17.9 |
+| base | audio + 1 s | 0.19 | **0.032** | 10.4 | 17.7 |
+| small | 30 s | 2.15 | 0.223 | 8.3 | 13.2 |
+| small | audio + 1 s | 0.74 | **0.102** | 8.6 | 13.7 |
+
+  On 20 recordings, padding with 0, 1, 2 and 5 s gave base a WER of 13.7, 12.5, 12.7 and 13.2% (30 s: 13.1%). The 60 recordings are harder than the first 20.
 - PhoWhisper writes in lowercase, without punctuation, and spells numbers out. The references use digits, so its scores count every number as errors.
 
 ### How it compares with ONNX Runtime Web
@@ -118,7 +128,6 @@ These led to the engine above.
 
 ## Next
 
-- **Windows the length of the audio.** Today the encoder always runs on 30 seconds; shorter windows would make short recordings 2–3× faster. Whisper is trained on 30-second windows, so the accuracy has to be checked.
 - **Less memory for small.** Its cross-attention cache could be int8 or fp16 (110 MB today).
 - **Relaxed SIMD where browsers have it** (Chrome, including on Android): its int8 dot product does 4× the work per instruction. Safari would keep today's kernels.
 - **Long audio.** Today windows are cut every 30 seconds; cut them at pauses instead, and add timestamps.

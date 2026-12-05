@@ -148,16 +148,17 @@ const hann = Float64Array.from({ length: N_FFT }, (_, i) => 0.5 - 0.5 * Math.cos
 const filterCache = new Map<number, MelFilter[]>();
 
 /**
- * The log-mel spectrogram of `audio` (16 kHz mono, at most 30 s are used), [mels][3000]:
- * the encoder's input_features.
+ * The log-mel spectrogram of `audio` (16 kHz mono), [mels][frames]: the encoder's
+ * input_features. The audio is padded with silence (or cut) to frames · 10 ms: 30 s by default,
+ * as Whisper was trained.
  */
-export function logMel(audio: Float32Array, mels = 80): Float32Array {
+export function logMel(audio: Float32Array, mels = 80, frames = WINDOW_FRAMES): Float32Array {
   let filters = filterCache.get(mels);
   if (!filters) filterCache.set(mels, (filters = melFilters(mels)));
 
   // Padded to 30 s with silence, then reflect-padded by half a window at each end.
   const half = N_FFT / 2;
-  const n = WINDOW_SAMPLES;
+  const n = frames * HOP;
   const x = new Float64Array(n + N_FFT);
   const used = Math.min(audio.length, n);
   for (let i = 0; i < used; i++) x[half + i] = audio[i];
@@ -166,13 +167,13 @@ export function logMel(audio: Float32Array, mels = 80): Float32Array {
     x[half + n - 1 + i] = x[half + n - 1 - i];
   }
 
-  const out = new Float32Array(mels * WINDOW_FRAMES);
+  const out = new Float32Array(mels * frames);
   const frame = new Float64Array(N_FFT);
   const re = new Float64Array(N_FFT);
   const im = new Float64Array(N_FFT);
   const power = new Float64Array(BINS);
   let max = -Infinity;
-  for (let t = 0; t < WINDOW_FRAMES; t++) {
+  for (let t = 0; t < frames; t++) {
     const start = t * HOP;
     for (let i = 0; i < N_FFT; i++) frame[i] = x[start + i] * hann[i];
     fft.transform(frame, null, re, im);
@@ -182,7 +183,7 @@ export function logMel(audio: Float32Array, mels = 80): Float32Array {
       let s = 0;
       for (let j = 0; j < weights.length; j++) s += weights[j] * power[first + j];
       const v = Math.log10(Math.max(s, 1e-10));
-      out[m * WINDOW_FRAMES + t] = v;
+      out[m * frames + t] = v;
       if (v > max) max = v;
     }
   }

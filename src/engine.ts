@@ -3,7 +3,7 @@
 // cross-origin isolated (a pool of helper workers, pool.ts), else on one.
 
 import { greedy } from './greedy';
-import { WINDOW_SAMPLES, logMel } from './mel';
+import { HOP, WINDOW_FRAMES, WINDOW_SAMPLES, logMel } from './mel';
 import { Pool } from './pool';
 import { Tokenizer } from './tokenizer';
 import { WasmDecoder } from './wasm-decoder';
@@ -29,6 +29,17 @@ export interface TranscriptStats {
   tokens: number;
   tokenMs: number;
   totalMs: number;
+}
+
+export interface TranscribeOptions {
+  /**
+   * How long each window is: the audio's length plus this much silence, in seconds (default 1),
+   * or 'full': 30 s, as Whisper was trained. Windows of long audio are 30 s either way.
+   *
+   * On FLEURS (vi, 60 recordings of about 12 s), the default is twice as fast as 'full', with
+   * the same accuracy for phowhisper-base and a WER 0.5 points higher for phowhisper-small.
+   */
+  window?: 'full' | number;
 }
 
 export interface Transcript {
@@ -85,7 +96,8 @@ export class Engine {
   }
 
   /** The text of `audio` (16 kHz mono). */
-  async transcribe(audio: Float32Array): Promise<Transcript> {
+  async transcribe(audio: Float32Array, options: TranscribeOptions = {}): Promise<Transcript> {
+    const window = options.window ?? 1;
     const t0 = performance.now();
     const stats: TranscriptStats = { audioMs: (audio.length / 16) | 0, windows: 0, melMs: 0, encoderMs: 0, promptMs: 0, tokens: 0, tokenMs: 0, totalMs: 0 };
     const tokenMs: number[] = [];
@@ -94,7 +106,10 @@ export class Engine {
     for (let start = 0; start < Math.max(audio.length, 1); start += WINDOW_SAMPLES) {
       stats.windows++;
       let t = performance.now();
-      const mel = logMel(audio.subarray(start, start + WINDOW_SAMPLES), this.encoder.mels);
+      const segment = audio.subarray(start, start + WINDOW_SAMPLES);
+      // an even number of frames, at most 30 s
+      const frames = window === 'full' ? WINDOW_FRAMES : Math.min(WINDOW_FRAMES, Math.max(2, 2 * Math.ceil((segment.length + window * 16000) / (2 * HOP))));
+      const mel = logMel(segment, this.encoder.mels, frames);
       stats.melMs += performance.now() - t;
       t = performance.now();
       const states = this.encoder.run(mel);

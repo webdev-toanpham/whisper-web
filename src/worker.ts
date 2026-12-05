@@ -3,7 +3,7 @@
 // (cached), builds the engine, and transcribes what it is sent. Its helper workers (helper.ts),
 // when the page is cross-origin isolated, are its own.
 
-import { Engine, type Transcript } from './engine';
+import { Engine, type TranscribeOptions, type Transcript } from './engine';
 import { fetchFile } from './files';
 import type { ModelFiles } from './models';
 
@@ -12,7 +12,7 @@ declare const self: DedicatedWorkerGlobalScope;
 /** Page → worker. */
 export type WorkerRequest =
   | { type: 'load'; model: ModelFiles; threads: number; cache: string | false }
-  | { type: 'transcribe'; id: number; audio: Float32Array };
+  | { type: 'transcribe'; id: number; audio: Float32Array; options: TranscribeOptions };
 
 /** Worker → page. */
 export type WorkerResponse =
@@ -58,11 +58,11 @@ self.onmessage = (e: MessageEvent<WorkerRequest>) => {
     load(msg.model, msg.threads, msg.cache).catch((err) => post({ type: 'load-error', message: message(err) }));
     return;
   }
-  const { id, audio } = msg;
+  const { id, audio, options } = msg;
   queue = queue.then(async () => {
     if (!engine) return post({ type: 'error', id, message: 'not loaded' });
     try {
-      post({ type: 'result', id, ...(await engine.transcribe(audio)) });
+      post({ type: 'result', id, ...(await engine.transcribe(audio, options)) });
     } catch (err) {
       post({ type: 'error', id, message: message(err) });
     }

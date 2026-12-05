@@ -5,11 +5,11 @@
 //   const whisper = await Whisper.load({ model: 'phowhisper-base' });
 //   const { text } = await whisper.transcribe(samples); // 16 kHz mono Float32Array
 
-import type { Transcript, TranscriptStats } from './engine';
+import type { TranscribeOptions, Transcript, TranscriptStats } from './engine';
 import { MODELS, type ModelFiles, type ModelName } from './models';
 import type { WorkerRequest, WorkerResponse } from './worker';
 
-export { MODELS, type ModelFiles, type ModelName, type Transcript, type TranscriptStats };
+export { MODELS, type ModelFiles, type ModelName, type TranscribeOptions, type Transcript, type TranscriptStats };
 
 export interface LoadOptions {
   /** A model by name, or its files (default: phowhisper-base). */
@@ -75,11 +75,11 @@ export class Whisper {
   }
 
   /** The text of `audio`: 16 kHz mono samples (copied). */
-  transcribe(audio: Float32Array): Promise<Transcript> {
+  transcribe(audio: Float32Array, options: TranscribeOptions = {}): Promise<Transcript> {
     const id = this.next++;
     return new Promise((resolve, reject) => {
       this.waiting.set(id, { resolve, reject });
-      const msg: WorkerRequest = { type: 'transcribe', id, audio: audio.slice() };
+      const msg: WorkerRequest = { type: 'transcribe', id, audio: audio.slice(), options };
       this.worker.postMessage(msg, [msg.audio.buffer]);
     });
   }

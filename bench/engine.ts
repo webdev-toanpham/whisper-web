@@ -3,7 +3,8 @@
 // accurate.
 //
 //   ?plan=computer|phone   queue a plan and run it      ?clear   forget the results first
-//   ?run=phowhisper-base/2/10   queue one run: model/threads/clips (repeat ?run= for more)
+//   ?run=phowhisper-base/2/10/1   queue one run: model/threads/clips/window, where window is
+//        seconds of silence after the audio (default 1) or "full" (30 s) (repeat ?run= for more)
 
 import { Whisper, type ModelName } from '../src/index';
 import { errors, sum, type Errors } from '../src/score';
@@ -13,6 +14,8 @@ interface Config {
   model: ModelName;
   threads: number;
   clips: number;
+  /** 'full' (30 s), or the audio's length plus this many seconds. */
+  window?: 'full' | number;
 }
 
 interface Result extends Config {
@@ -30,7 +33,7 @@ interface Result extends Config {
 }
 
 const median = (x: number[]) => [...x].sort((a, b) => a - b)[x.length >> 1] ?? NaN;
-const cfg = (model: ModelName, threads: number, clips: number): Config => ({ model, threads, clips });
+const cfg = (model: ModelName, threads: number, clips: number, window: 'full' | number = 1): Config => ({ model, threads, clips, window });
 
 const PLANS: Record<string, () => Config[]> = {
   computer: () => [1, 2, 4].flatMap((t) => [cfg('phowhisper-base', t, 20), cfg('phowhisper-small', t, 20)]),
@@ -65,7 +68,7 @@ async function runOne(c: Config): Promise<Result> {
   try {
     for (const [i, clip] of clips.entries()) {
       const audio = readWav(await (await fetch(clip.file)).arrayBuffer());
-      const { text, stats } = await whisper.transcribe(audio);
+      const { text, stats } = await whisper.transcribe(audio, { window: c.window });
       enc.push(stats.encoderMs);
       prompt.push(stats.promptMs);
       token.push(stats.tokenMs);
@@ -101,13 +104,13 @@ const bench = new Bench<Config, Result>({
   key: 'whisper-web-engine',
   plans: PLANS,
   parseRun: (s) => {
-    const [model, threads = '2', clips = '10'] = s.split('/');
-    return cfg(model as ModelName, Number(threads), Number(clips));
+    const [model, threads = '2', clips = '10', window = '1'] = s.split('/');
+    return cfg(model as ModelName, Number(threads), Number(clips), window === 'full' ? 'full' : Number(window));
   },
   run: runOne,
   row: (r: Result | Failed<Config>) => {
     const ok = r as Result;
-    return [r.model, ok.ran !== undefined && ok.ran !== r.threads ? `${ok.ran} of ${r.threads}` : r.threads, ok.mb ?? '–', secs(ok.loadMs), secs(ok.encMs), ok.promptMs ?? '–', ok.tokenMs ?? '–', ok.rtf ?? '–', ok.cer ?? '–', ok.wer ?? '–', 'error' in r ? r.error : `${r.clips} clips`];
+    return [`${r.model} ${r.window === 'full' ? '30 s' : `+${r.window ?? 1} s`}`, ok.ran !== undefined && ok.ran !== r.threads ? `${ok.ran} of ${r.threads}` : r.threads, ok.mb ?? '–', secs(ok.loadMs), secs(ok.encMs), ok.promptMs ?? '–', ok.tokenMs ?? '–', ok.rtf ?? '–', ok.cer ?? '–', ok.wer ?? '–', 'error' in r ? r.error : `${r.clips} clips`];
   },
 });
 
